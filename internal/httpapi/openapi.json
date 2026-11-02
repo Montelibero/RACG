@@ -191,6 +191,53 @@
           }
         }
       },
+      "SessionRenewRequest": {
+        "type": "object",
+        "description": "Optional display context for the operator. The pending operation is never executed by Extend; the client resubmits it through the normal request path after the session is extended.",
+        "properties": {
+          "pending_op": {
+            "$ref": "#/components/schemas/Op"
+          }
+        }
+      },
+      "SessionRenewResponse": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PENDING_APPROVAL",
+              "ACTIVE"
+            ]
+          }
+        }
+      },
+      "SessionRenewalStatusResponse": {
+        "type": "object",
+        "required": [
+          "request_id",
+          "status"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PENDING_APPROVAL",
+              "APPROVED",
+              "DENIED"
+            ]
+          }
+        }
+      },
       "CreateRequestRequest": {
         "type": "object",
         "required": [
@@ -889,6 +936,112 @@
           },
           "401": {
             "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/session/renew": {
+      "post": {
+        "summary": "Ask the operator to extend an expired session",
+        "description": "Accepts an expired-but-known bearer token and creates one pending session.renew prompt. Approving it extends the same token and session id, so ALLOW_SESSION rules and request history continue. Denying it ends the session permanently. The prompt is never auto-approved and approving it never runs a command. Expired tokens stay renewable for 30 days.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionRenewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "renewal pending, or the session is already active",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRenewResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "token is unknown, revoked, or past the renewable window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "SESSION_RENEW_DENIED: the session was already ended; pair a new client",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/session/renewal/{request_id}": {
+      "get": {
+        "summary": "Poll a session renewal request",
+        "description": "Poll with the same bearer token. The request is visible only to the session that created it.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "renewal state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRenewalStatusResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "token is unknown, revoked, or past the renewable window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "renewal request not found for this session",
             "content": {
               "application/json": {
                 "schema": {
@@ -1941,7 +2094,7 @@
     "/v1/approver/sessions": {
       "get": {
         "summary": "List agent sessions (signed poll)",
-        "description": "Same signed poll headers as the pending list. Returns session_id, client_id and expires_at for every live auth-token session.",
+        "description": "Same signed poll headers as the pending list. Returns session_id, client_id, expires_at and expired for every live auth-token session. Expired entries stay renewable for 30 days.",
         "responses": {
           "200": {
             "description": "session list",
@@ -1963,6 +2116,9 @@
                           },
                           "expires_at": {
                             "type": "string"
+                          },
+                          "expired": {
+                            "type": "boolean"
                           }
                         }
                       }
@@ -2033,6 +2189,16 @@
           },
           "404": {
             "description": "unknown session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SESSION_ENDED: the session was denied or revoked; pair a new client",
             "content": {
               "application/json": {
                 "schema": {

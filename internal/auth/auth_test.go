@@ -163,14 +163,82 @@ func TestTokenSlidingExpiry(t *testing.T) {
 		t.Fatalf("verify after slide: %v", err)
 	}
 
-	// Idle past the slid deadline: expired.
+	// Idle past the slid deadline: expired, but still renewable for the
+	// operator-approved extension window.
 	clk.Advance(5*time.Minute + time.Second)
 	if _, err := m.Verify(tok); err != ErrSessionExpired {
 		t.Fatalf("expected expired, got %v", err)
 	}
-	// Expired tokens are collected.
+	if _, err := m.Verify(tok); err != ErrSessionExpired {
+		t.Fatalf("expired token must stay known inside the renewable window, got %v", err)
+	}
+	// Past the renewable window it is collected.
+	clk.Advance(RenewableWindow + time.Second)
 	if _, err := m.Verify(tok); err != ErrUnauthorized {
 		t.Fatalf("expected unauthorized after cleanup, got %v", err)
+	}
+}
+
+func TestExpiredTokenStaysRenewable(t *testing.T) {
+	clk := NewFakeClock(time.Unix(1000, 0).UTC())
+	m := NewTokenManager(clk)
+
+	tok, _ := m.Issue("sess1", "codex-home", time.Minute)
+	clk.Advance(2 * time.Minute)
+
+	claims, expired, err := m.Inspect(tok)
+	if err != nil || !expired || claims.SessionID != "sess1" {
+		t.Fatalf("inspect expired: claims=%+v expired=%v err=%v", claims, expired, err)
+	}
+	if _, err := m.Verify(tok); err != ErrSessionExpired {
+		t.Fatalf("verify expired: %v", err)
+	}
+	if _, err := m.ExtendSession("sess1", 10*time.Minute); err != nil {
+		t.Fatalf("extend expired session: %v", err)
+	}
+	if _, err := m.Verify(tok); err != nil {
+		t.Fatalf("verify after extension: %v", err)
+	}
+}
+
+func TestExtendSessionCollectsPastRenewableWindow(t *testing.T) {
+	clk := NewFakeClock(time.Unix(1000, 0).UTC())
+	m := NewTokenManager(clk)
+
+	tok, _ := m.Issue("sess1", "codex-home", time.Minute)
+	clk.Advance(time.Minute + RenewableWindow + time.Second)
+
+	if _, err := m.ExtendSession("sess1", time.Hour); err != ErrSessionNotFound {
+		t.Fatalf("extend past window: %v", err)
+	}
+	if _, err := m.Verify(tok); err != ErrUnauthorized {
+		t.Fatalf("verify past window: %v", err)
+	}
+}
+
+func TestListSessionsKeepsRenewableExpiredOnly(t *testing.T) {
+	clk := NewFakeClock(time.Unix(1000, 0).UTC())
+	m := NewTokenManager(clk)
+
+	m.Issue("sess-new", "client-new", time.Hour)
+	m.Issue("sess-old", "client-old", time.Minute)
+	clk.Advance(2 * time.Minute)
+
+	got := map[string]bool{}
+	for _, s := range m.ListSessions() {
+		got[s.SessionID] = true
+	}
+	if !got["sess-new"] || !got["sess-old"] {
+		t.Fatalf("expired renewable session must be listed: %+v", got)
+	}
+
+	clk.Advance(RenewableWindow)
+	got = map[string]bool{}
+	for _, s := range m.ListSessions() {
+		got[s.SessionID] = true
+	}
+	if got["sess-old"] {
+		t.Fatalf("session past the renewable window must be collected: %+v", got)
 	}
 }
 
@@ -382,5 +450,39 @@ func TestTokenExtendSession(t *testing.T) {
 	clk.Advance(24 * time.Hour)
 	if _, err := m.Verify(tokA); err != nil {
 		t.Fatalf("verify after clearing: %v", err)
+	}
+}
+
+func TestExtendSessionFiresPersistenceEvent(t *testing.T) {
+	clk := NewFakeClock(time.Unix(1000, 0).UTC())
+	m := NewTokenManager(clk)
+
+	type event struct {
+		hash    string
+		claims  Claims
+		deleted bool
+	}
+	var got []event
+	m.OnChange(func(hash string, claims Claims, deleted bool) {
+		got = append(got, event{hash: hash, claims: claims, deleted: deleted})
+	})
+
+	tok, _ := m.Issue("sess-persist", "client-persist", time.Minute)
+	if len(got) != 1 {
+		t.Fatalf("issue events=%d", len(got))
+	}
+	clk.Advance(2 * time.Minute)
+	if _, err := m.ExtendSession("sess-persist", time.Hour); err != nil {
+		t.Fatalf("extend: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("extend events=%d", len(got))
+	}
+	last := got[len(got)-1]
+	if last.deleted || last.hash != HashToken(tok) {
+		t.Fatalf("extend event=%+v", last)
+	}
+	if !last.claims.ExpiresAt.Equal(clk.Now().Add(time.Hour)) {
+		t.Fatalf("persisted expiry=%v", last.claims.ExpiresAt)
 	}
 }

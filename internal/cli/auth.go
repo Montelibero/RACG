@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -104,6 +105,10 @@ examples:
 The login response compares the embedded client and server versions using only
 the RACG connection. It never contacts GitHub. A version mismatch or an older
 server without server_version prints a recommendation but never blocks login.
+
+An expired idle session is renewed by the next operational command through a
+TUI/phone Extend prompt; racg session status only reports EXPIRED or ENDED. Use login
+for a new client or after a denied renewal.
 `
 }
 
@@ -159,6 +164,12 @@ func (c *AuthCmd) RunUse(args []string) int {
 func (c *AuthCmd) runSessionStatus(args []string) int {
 	fs := flag.NewFlagSet("racg session status", flag.ContinueOnError)
 	fs.SetOutput(c.stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(c.stderr, "usage: racg session status [--name PROFILE] [--host URL] [--token TOKEN]")
+		fmt.Fprintln(c.stderr, "Reports ACTIVE, EXPIRED, or ENDED without prompting for extension.")
+		fmt.Fprintln(c.stderr, "EXPIRED is extended by the next operational command; ENDED requires a new pairing code.")
+		fs.PrintDefaults()
+	}
 	host := fs.String("host", strings.TrimSpace(os.Getenv("RACG_HOST")), "RACG server URL")
 	token := fs.String("token", strings.TrimSpace(os.Getenv("RACG_TOKEN")), "session bearer token")
 	name := fs.String("name", strings.TrimSpace(os.Getenv("RACG_CLIENT_NAME")), "client profile name")
@@ -170,13 +181,22 @@ func (c *AuthCmd) runSessionStatus(args []string) int {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(h, tok)
+	client, err := newRACGClient(h, tok, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	me, err := client.sessionMe()
+	me, err := client.sessionMeNoRenew()
 	if err != nil {
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) && errorCodeIs([]byte(statusErr.Body), "SESSION_EXPIRED") {
+			fmt.Fprintf(c.stdout, "host: %s\nstatus: EXPIRED\nhint: the next operational command asks the operator to extend this session\n", h)
+			return 0
+		}
+		if errors.Is(err, errSessionEnded) || (errors.As(err, &statusErr) && errorCodeIs([]byte(statusErr.Body), "SESSION_ENDED")) {
+			fmt.Fprintf(c.stdout, "host: %s\nstatus: ENDED\nhint: this session was denied or revoked; run racg login with a new pairing code\n", h)
+			return 0
+		}
 		fmt.Fprintf(c.stderr, "session status failed: %v\n", err)
 		return 1
 	}

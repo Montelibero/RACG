@@ -69,7 +69,7 @@ func (c *ConfigCmd) runSet(args []string) int {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken)
+	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2

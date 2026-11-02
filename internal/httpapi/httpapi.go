@@ -91,6 +91,12 @@ type API struct {
 
 	mu             sync.Mutex
 	lockedClientIP string
+	endedSessions  map[string]bool
+	knownSessions  map[string]bool
+
+	// renewMu serializes session.renew creation so concurrent expired
+	// clients get exactly one pending prompt per session.
+	renewMu sync.Mutex
 
 	reqsMu sync.Mutex
 	reqs   map[string]requestRecord
@@ -293,6 +299,8 @@ func New(cfg config.Config, opts ...Option) *API {
 		live:               map[string]*liveOutput{},
 		serverName:         serverName,
 		approverChallenges: map[string]time.Time{},
+		endedSessions:      map[string]bool{},
+		knownSessions:      map[string]bool{},
 	}
 
 	a.pairing = auth.NewPairing(6, time.Duration(cfg.PairingCodeTTLSeconds)*time.Second, auth.RealClock{})
@@ -412,7 +420,6 @@ type ApproverRequest struct {
 	OpSHA256  string          `json:"op_sha256"`
 	CreatedAt string          `json:"created_at,omitempty"`
 }
-
 
 func approverRequestFromRecord(rec requestRecord) ApproverRequest {
 	copy := rec
@@ -800,6 +807,7 @@ func (a *API) ListJobsForTUI(includeFinished bool) []TUIRequest {
 			return false
 		}
 	})
+	out = withoutSessionRenewals(out)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
 	return out
 }
@@ -807,7 +815,21 @@ func (a *API) ListJobsForTUI(includeFinished bool) []TUIRequest {
 func (a *API) ListApprovedForTUI() []TUIRequest {
 	a.reqsMu.Lock()
 	defer a.reqsMu.Unlock()
-	return listForTUI(a.reqs, func(st string) bool { return st == "APPROVED" || st == "QUEUED" })
+	out := listForTUI(a.reqs, func(st string) bool { return st == "APPROVED" || st == "QUEUED" })
+	return withoutSessionRenewals(out)
+}
+
+// withoutSessionRenewals keeps the Jobs panel about operations. Renewal
+// prompts live in the Pending list until decided and in History afterwards.
+func withoutSessionRenewals(items []TUIRequest) []TUIRequest {
+	out := items[:0]
+	for _, it := range items {
+		if it.IsSessionRenew {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
 }
 
 func (a *API) ListSessionRulesForTUI() []store.RuleRow {
@@ -1037,8 +1059,11 @@ func (a *API) GetRequestInfoForTUI(requestID string) (TUIRequestInfo, bool) {
 		ClientID:  rec.ClientID,
 		RiskFlags: append([]string(nil), rec.RiskFlags...),
 		CreatedAt: rec.CreatedAt,
-		Decision:  rec.Decision,
-		Result:    rec.Result,
+		// Session renewal prompts are not operations; the TUI renders
+		// Extend/Deny instead of reusable-rule scopes.
+		IsSessionRenew: requestOpType(rec) == "session.renew",
+		Decision:       rec.Decision,
+		Result:         rec.Result,
 	}, true
 }
 
@@ -1049,14 +1074,15 @@ func listForTUI(m map[string]requestRecord, want func(string) bool) []TUIRequest
 			continue
 		}
 		out = append(out, TUIRequest{
-			ID:        rec.ID,
-			Status:    rec.Status,
-			Summary:   summarizeOp(rec),
-			Details:   tuiDetails(rec),
-			SessionID: rec.SessionID,
-			ClientID:  rec.ClientID,
-			RiskFlags: append([]string(nil), rec.RiskFlags...),
-			CreatedAt: rec.CreatedAt,
+			ID:             rec.ID,
+			Status:         rec.Status,
+			Summary:        summarizeOp(rec),
+			Details:        tuiDetails(rec),
+			SessionID:      rec.SessionID,
+			ClientID:       rec.ClientID,
+			RiskFlags:      append([]string(nil), rec.RiskFlags...),
+			CreatedAt:      rec.CreatedAt,
+			IsSessionRenew: requestOpType(rec) == "session.renew",
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt < out[j].CreatedAt })
@@ -1074,6 +1100,8 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("/openapi.json", a.handleOpenAPI)
 	mux.HandleFunc("/v1/info", a.handleInfo)
 	mux.HandleFunc("/v1/session/open", a.handleSessionOpen)
+	mux.HandleFunc("/v1/session/renew", a.handleSessionRenew)
+	mux.HandleFunc("/v1/session/renewal/", a.handleSessionRenewalStatus)
 	mux.HandleFunc("/v1/session/me", a.withAuth(a.handleSessionMe))
 	mux.HandleFunc("/v1/uploads", a.withAuth(a.handleUploadStage))
 	mux.HandleFunc("/v1/requests", a.withAuth(a.handleRequests))
@@ -1241,6 +1269,13 @@ func (a *API) handleRequests(w http.ResponseWriter, r *http.Request, c auth.Clai
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "op.type is required", "")
 		return
 	}
+	// Renewals are minted by the server for an expired session. A live agent
+	// must not be able to create one (and extend its own lifetime) through
+	// the normal request endpoint.
+	if req.Op.Type == "session.renew" {
+		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "session.renew is server-issued", "")
+		return
+	}
 	if len(req.Op.Payload) == 0 {
 		req.Op.Payload = []byte(`{}`)
 	}
@@ -1388,6 +1423,10 @@ func mustJSON(v any) json.RawMessage {
 }
 
 func (a *API) executeApprovedRequest(requestID string, c auth.Claims, op rules.Op) {
+	// Renewals only extend authorization; they are never executed.
+	if op.Type == "session.renew" {
+		return
+	}
 	a.reqsMu.Lock()
 	rec0, ok0 := a.reqs[requestID]
 	a.reqsMu.Unlock()
@@ -1707,6 +1746,12 @@ func (a *API) decideInternalWithSource(ctx context.Context, requestID string, de
 		return errors.New("BAD_REQUEST")
 	}
 
+	// Serialize with session.renew creation. A decision must not extend the
+	// token between handleSessionRenew's expiry check and its prompt insert.
+	// Lock order is renewMu -> reqsMu everywhere.
+	a.renewMu.Lock()
+	defer a.renewMu.Unlock()
+
 	a.reqsMu.Lock()
 	rec, ok := a.reqs[requestID]
 	if !ok {
@@ -1720,6 +1765,20 @@ func (a *API) decideInternalWithSource(ctx context.Context, requestID string, de
 
 	var op rules.Op
 	_ = json.Unmarshal(rec.Op, &op)
+	isSessionRenew := op.Type == "session.renew"
+	if isSessionRenew {
+		switch decision {
+		case "ALLOW_ONCE", "ALLOW_SESSION", "ALLOW_ALWAYS", "ALLOW_RULE":
+			// The only allow semantics for a renewal are "extend this
+			// session". A reusable rule makes no sense and is not created.
+			decision = "ALLOW_ONCE"
+		case "DENY":
+			// keep the denial
+		default:
+			a.reqsMu.Unlock()
+			return errors.New("BAD_REQUEST")
+		}
+	}
 	plan, err := application.PlanLocalDecision(op, rec.RiskFlags, decision, overrideRules, a.cfg.AllowAlwaysForDangerous)
 	if err != nil {
 		a.reqsMu.Unlock()
@@ -1761,22 +1820,77 @@ func (a *API) decideInternalWithSource(ctx context.Context, requestID string, de
 		a.reqs[requestID] = rec
 		a.reqsMu.Unlock()
 		a.cleanupUploadForOp(op)
+		if isSessionRenew {
+			// Deny is final for this session: mark it ended (which also drops
+			// its grants) so another renewal asks for a new pairing code.
+			a.markSessionEnded(ctx, rec.SessionID)
+		}
 
+		denyData := map[string]any{
+			"decision":        "DENY",
+			"decision_source": decisionSource,
+			"status":          "DENIED",
+		}
+		if isSessionRenew {
+			denyData["session_renew"] = true
+		}
 		a.hub.Publish(events.Event{
 			Type:      "request.decision",
 			RequestID: requestID,
-			SessionID: c.SessionID,
-			ClientID:  c.ClientID,
-			Data: map[string]any{
-				"decision":        "DENY",
-				"decision_source": decisionSource,
-				"status":          "DENIED",
-			},
+			SessionID: rec.SessionID,
+			ClientID:  rec.ClientID,
+			Data:      denyData,
 		})
 		return nil
 
 	case "ALLOW_ONCE", "ALLOW_SESSION", "ALLOW_ALWAYS":
 		createdRules := plan.Rules
+
+		if isSessionRenew {
+			// Keep reqsMu until the token is actually extended: the status poll
+			// must not observe APPROVED before the token works.
+			if _, err := a.tokens.ExtendSession(rec.SessionID, a.sessionTTL()); err != nil {
+				a.markSessionEnded(ctx, rec.SessionID)
+				failedAt := time.Now().UTC()
+				if a.st != nil {
+					_ = a.st.OverrideDecision(ctx, requestID, "DENIED", store.Decision{
+						RequestID: requestID, Decision: "DENY", DecisionSource: decisionSource, DecidedAt: failedAt,
+					})
+				}
+				rec.Status = "DENIED"
+				rec.Decision = &decisionRecord{
+					Decision: "DENY", DecisionSource: decisionSource, DecidedAt: failedAt.Format(time.RFC3339Nano),
+				}
+				a.reqs[requestID] = rec
+				a.reqsMu.Unlock()
+				a.hub.Publish(events.Event{
+					Type: "request.decision", RequestID: requestID,
+					SessionID: rec.SessionID, ClientID: rec.ClientID,
+					Data: map[string]any{
+						"decision": "DENY", "decision_source": decisionSource,
+						"status": "DENIED", "session_renew": true,
+					},
+				})
+				return fmt.Errorf("extend session: %w", err)
+			}
+			rec.Status = "APPROVED"
+			rec.Decision = dec
+			a.reqs[requestID] = rec
+			a.reqsMu.Unlock()
+			a.hub.Publish(events.Event{
+				Type:      "request.decision",
+				RequestID: requestID,
+				SessionID: rec.SessionID,
+				ClientID:  rec.ClientID,
+				Data: map[string]any{
+					"decision":        decision,
+					"decision_source": decisionSource,
+					"status":          "APPROVED",
+					"session_renew":   true,
+				},
+			})
+			return nil
+		}
 
 		rec.Status = "APPROVED"
 		rec.Decision = dec
@@ -1805,7 +1919,7 @@ func (a *API) decideInternalWithSource(ctx context.Context, requestID string, de
 			},
 		})
 
-		go a.executeApprovedRequest(requestID, c, op)
+		go a.executeApprovedRequest(requestID, auth.Claims{SessionID: rec.SessionID, ClientID: rec.ClientID}, op)
 		return nil
 	default:
 		a.reqsMu.Unlock()
@@ -1898,6 +2012,20 @@ func summarizeOp(rec requestRecord) string {
 			return "conf.set " + p.Path + " " + p.Key
 		}
 		return "conf.set"
+	case "session.renew":
+		var p struct {
+			PendingOp json.RawMessage `json:"pending_op"`
+		}
+		_ = json.Unmarshal(op.Payload, &p)
+		if len(p.PendingOp) > 0 {
+			var next struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(p.PendingOp, &next) == nil && next.Type != "" && next.Type != "session.renew" {
+				return "session expired · next: " + summarizeOp(requestRecord{Op: p.PendingOp})
+			}
+		}
+		return "session expired · extend to resume"
 	default:
 		return op.Type
 	}
@@ -2093,6 +2221,41 @@ func tuiDetailsWithRules(rec requestRecord, engine *rules.Engine) string {
 		if p.BackupDir != "" {
 			fmt.Fprintf(&b, "\nbackup_dir: %s", escapeTUIViewText(p.BackupDir))
 		}
+		return b.String()
+	case "session.renew":
+		var p struct {
+			SessionID string          `json:"session_id"`
+			ClientID  string          `json:"client_id"`
+			ExpiredAt string          `json:"expired_at"`
+			Role      string          `json:"role"`
+			PendingOp json.RawMessage `json:"pending_op"`
+		}
+		_ = json.Unmarshal(op.Payload, &p)
+		var b strings.Builder
+		b.WriteString("operation: EXTEND SESSION\n")
+		b.WriteString("effect: restores this agent session; its ALLOW_SESSION rules keep working\n")
+		if p.ClientID != "" {
+			fmt.Fprintf(&b, "client_id: %s\n", escapeTUIViewText(p.ClientID))
+		}
+		if p.SessionID != "" {
+			fmt.Fprintf(&b, "session_id: %s\n", escapeTUIViewText(p.SessionID))
+		}
+		if p.Role != "" {
+			fmt.Fprintf(&b, "role: %s\n", escapeTUIViewText(p.Role))
+		}
+		if p.ExpiredAt != "" {
+			fmt.Fprintf(&b, "expired_at: %s\n", escapeTUIViewText(p.ExpiredAt))
+		}
+		if len(p.PendingOp) > 0 {
+			var next rules.Op
+			if json.Unmarshal(p.PendingOp, &next) == nil && next.Type != "" && next.Type != "session.renew" {
+				b.WriteString("\nnext (not executed by Extend):\n  ")
+				b.WriteString(escapeTUIViewText(summarizeOp(requestRecord{Op: p.PendingOp})))
+				b.WriteByte('\n')
+			}
+		}
+		b.WriteString("\napprove:\textends the session by the default TTL; no command runs")
+		b.WriteString("\ndeny:\tends the session permanently; a new pairing code is required")
 		return b.String()
 	default:
 		return ""
@@ -2374,6 +2537,12 @@ func (a *API) mustAuth(w http.ResponseWriter, r *http.Request) (auth.Claims, boo
 	}
 	claims, err := a.tokens.Verify(tok)
 	if err != nil {
+		if errors.Is(err, auth.ErrSessionExpired) {
+			if expiredClaims, expired, inspectErr := a.tokens.Inspect(tok); inspectErr == nil && expired && a.sessionEnded(r.Context(), expiredClaims.SessionID) {
+				writeError(w, http.StatusForbidden, "SESSION_ENDED", "session was ended; pair a new client", "")
+				return auth.Claims{}, false
+			}
+		}
 		code, status := mapAuthErr(err)
 		writeError(w, status, code, code, "")
 		return auth.Claims{}, false

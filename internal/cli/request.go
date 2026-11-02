@@ -59,6 +59,12 @@ func requestUsage() string {
 func (c *RequestCmd) RunRun(args []string) int {
 	fs := flag.NewFlagSet("racg run", flag.ContinueOnError)
 	fs.SetOutput(c.stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(c.stderr, "usage: racg run [flags] -- <command> [args...]")
+		fmt.Fprintln(c.stderr, "An expired idle session creates a TUI/phone Extend prompt; after approval the same")
+		fmt.Fprintln(c.stderr, "session resumes and the command is submitted automatically. Deny is final.")
+		fs.PrintDefaults()
+	}
 
 	host := fs.String("host", strings.TrimSpace(os.Getenv("RACG_HOST")), "RACG server URL")
 	token := fs.String("token", strings.TrimSpace(os.Getenv("RACG_TOKEN")), "session bearer token")
@@ -122,7 +128,7 @@ func (c *RequestCmd) RunRun(args []string) int {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken)
+	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
@@ -249,7 +255,7 @@ func (c *RequestCmd) runWait(args []string) int {
 		fmt.Fprintln(c.stderr, err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken)
+	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
 	if err != nil {
 		fmt.Fprintln(c.stderr, err)
 		return 2
@@ -296,7 +302,7 @@ func (c *RequestCmd) runCancel(args []string) int {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken)
+	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
@@ -330,7 +336,7 @@ func (c *RequestCmd) runList(args []string) int {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken)
+	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
@@ -381,6 +387,8 @@ func opSummary(op json.RawMessage) string {
 			return parsed.Type
 		}
 		return parsed.Type + " " + strings.Join(p.Argv, " ")
+	case "session.renew":
+		return "session renewal"
 	}
 	var p struct {
 		Path string `json:"path"`
@@ -416,7 +424,7 @@ func (c *RequestCmd) runLogs(args []string) int {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken)
+	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
@@ -491,7 +499,7 @@ func (c *RequestCmd) runTail(args []string) int {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken)
+	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
@@ -535,6 +543,8 @@ type racgClient struct {
 	token      string
 	http       *http.Client
 	unredacted bool
+	notice     io.Writer
+	renewPoll  time.Duration
 }
 
 type requestCreateResp struct {
@@ -603,7 +613,7 @@ type sessionMeResp struct {
 	PrivilegeMode string `json:"privilege_mode"`
 }
 
-func newRACGClient(host, token string) (*racgClient, error) {
+func newRACGClient(host, token string, notice ...io.Writer) (*racgClient, error) {
 	host = strings.TrimRight(strings.TrimSpace(host), "/")
 	if host == "" {
 		return nil, errors.New("host is required")
@@ -611,7 +621,15 @@ func newRACGClient(host, token string) (*racgClient, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, errors.New("token is required; pass --token or set RACG_TOKEN")
 	}
-	return &racgClient{baseURL: host, token: strings.TrimSpace(token), http: &http.Client{Timeout: 30 * time.Second}}, nil
+	w := io.Writer(os.Stderr)
+	if len(notice) > 0 {
+		if notice[0] == nil {
+			w = io.Discard
+		} else {
+			w = notice[0]
+		}
+	}
+	return &racgClient{baseURL: host, token: strings.TrimSpace(token), http: &http.Client{Timeout: 30 * time.Second}, notice: w, renewPoll: sessionRenewPollDefault}, nil
 }
 
 func (c *racgClient) createRequest(body map[string]any) (requestCreateResp, error) {
@@ -658,6 +676,16 @@ func (c *racgClient) outputPath(path string) string {
 func (c *racgClient) sessionMe() (sessionMeResp, error) {
 	var out sessionMeResp
 	if err := c.doJSON(http.MethodGet, "/v1/session/me", nil, &out); err != nil {
+		return sessionMeResp{}, err
+	}
+	return out, nil
+}
+
+// sessionMeNoRenew inspects auth without prompting the operator. It is used by
+// `racg session status`, which must report EXPIRED instead of hanging.
+func (c *racgClient) sessionMeNoRenew() (sessionMeResp, error) {
+	var out sessionMeResp
+	if err := c.doJSONContextRetry(context.Background(), http.MethodGet, "/v1/session/me", nil, &out, false); err != nil {
 		return sessionMeResp{}, err
 	}
 	return out, nil
@@ -810,36 +838,44 @@ func (c *racgClient) doJSON(method, path string, body any, out any) error {
 	return c.doJSONContext(context.Background(), method, path, body, out)
 }
 
+const sessionRenewWait = 10 * time.Minute
+const sessionRenewPollDefault = 2 * time.Second
+
+var errSessionRenewDenied = &httpStatusError{StatusCode: http.StatusForbidden, Body: "session renewal was denied; ask the operator for a new pairing code"}
+
+var errSessionEnded = &httpStatusError{StatusCode: http.StatusForbidden, Body: "session was ended; run racg login with a new pairing code"}
+
+func sessionRenewFailure(message string) error {
+	return &httpStatusError{StatusCode: http.StatusForbidden, Body: message}
+}
+
+func sessionRenewAuthFailure(message string) error {
+	return &httpStatusError{StatusCode: http.StatusUnauthorized, Body: message}
+}
+
 func (c *racgClient) doJSONContext(ctx context.Context, method, path string, body any, out any) error {
-	var r io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
+	return c.doJSONContextRetry(ctx, method, path, body, out, true)
+}
+
+func (c *racgClient) doJSONContextRetry(ctx context.Context, method, path string, body any, out any, allowRenew bool) error {
+	status, respBody, err := c.rawRequest(ctx, method, path, body)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusUnauthorized && allowRenew && isSessionExpiredBody(respBody) {
+		if err := c.renewSession(ctx, pendingOpForRenewal(method, path, body)); err != nil {
 			return err
 		}
-		r = bytes.NewReader(b)
+		return c.doJSONContextRetry(ctx, method, path, body, out, false)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, r)
-	if err != nil {
-		return err
+	if status == http.StatusUnauthorized && isUnauthorizedBody(respBody) {
+		return sessionRenewAuthFailure("session is no longer valid; run racg login with a new pairing code")
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if status == http.StatusForbidden && errorCodeIs(respBody, "SESSION_ENDED") {
+		return errSessionEnded
 	}
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &httpStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBody))}
+	if status < 200 || status >= 300 {
+		return &httpStatusError{StatusCode: status, Body: strings.TrimSpace(string(respBody))}
 	}
 	if out == nil {
 		return nil
@@ -855,37 +891,212 @@ func (c *racgClient) doText(method, path string, body any) (string, error) {
 }
 
 func (c *racgClient) doTextContext(ctx context.Context, method, path string, body any) (string, error) {
+	return c.doTextContextRetry(ctx, method, path, body, true)
+}
+
+func (c *racgClient) doTextContextRetry(ctx context.Context, method, path string, body any, allowRenew bool) (string, error) {
+	status, respBody, err := c.rawRequest(ctx, method, path, body)
+	if err != nil {
+		return "", err
+	}
+	if status == http.StatusUnauthorized && allowRenew && isSessionExpiredBody(respBody) {
+		if err := c.renewSession(ctx, pendingOpForRenewal(method, path, body)); err != nil {
+			return "", err
+		}
+		return c.doTextContextRetry(ctx, method, path, body, false)
+	}
+	if status == http.StatusUnauthorized && isUnauthorizedBody(respBody) {
+		return "", sessionRenewAuthFailure("session is no longer valid; run racg login with a new pairing code")
+	}
+	if status == http.StatusForbidden && errorCodeIs(respBody, "SESSION_ENDED") {
+		return "", errSessionEnded
+	}
+	if status < 200 || status >= 300 {
+		return "", &httpStatusError{StatusCode: status, Body: strings.TrimSpace(string(respBody))}
+	}
+	return string(respBody), nil
+}
+
+// rawRequest performs one HTTP request without renewal handling. Renewal uses
+// it directly so a 401 from /v1/session/renew cannot recurse.
+func (c *racgClient) rawRequest(ctx context.Context, method, path string, body any) (int, []byte, error) {
 	var r io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return "", err
+			return 0, nil, err
 		}
 		r = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, r)
 	if err != nil {
-		return "", err
+		return 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
-
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", err
+		return 0, nil, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", &httpStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBody))}
+	return resp.StatusCode, respBody, nil
+}
+
+func isSessionExpiredBody(body []byte) bool {
+	return errorCodeIs(body, "SESSION_EXPIRED")
+}
+
+func isUnauthorizedBody(body []byte) bool {
+	return errorCodeIs(body, "UNAUTHORIZED")
+}
+
+func errorCodeIs(body []byte, code string) bool {
+	var envelope struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
 	}
-	return string(respBody), nil
+	if json.Unmarshal(body, &envelope) == nil {
+		return envelope.Error.Code == code
+	}
+	return strings.Contains(string(body), `"`+code+`"`)
+}
+
+// pendingOpForRenewal attaches the operation the agent was about to submit as
+// context for the operator. Approval extends the session only; the operation
+// still follows the normal request path afterwards.
+func pendingOpForRenewal(method, path string, body any) json.RawMessage {
+	if method != http.MethodPost || path != "/v1/requests" || body == nil {
+		return nil
+	}
+	m, ok := body.(map[string]any)
+	if !ok {
+		return nil
+	}
+	op, ok := m["op"]
+	if !ok {
+		return nil
+	}
+	raw, err := json.Marshal(op)
+	if err != nil || len(raw) == 0 || len(raw) > 64*1024 {
+		return nil
+	}
+	return raw
+}
+
+func (c *racgClient) renewPollInterval() time.Duration {
+	if c.renewPoll > 0 {
+		return c.renewPoll
+	}
+	return sessionRenewPollDefault
+}
+
+// renewSession turns an expired token into an operator prompt and waits for
+// the decision. Approval extends the same token, so no secret is transferred.
+func (c *racgClient) renewSession(ctx context.Context, pendingOp json.RawMessage) error {
+	var requestBody any
+	if len(pendingOp) > 0 {
+		requestBody = map[string]any{"pending_op": pendingOp}
+	}
+	status, body, err := c.rawRequest(ctx, http.MethodPost, "/v1/session/renew", requestBody)
+	if err != nil {
+		return err
+	}
+	var created struct {
+		RequestID string `json:"request_id"`
+		Status    string `json:"status"`
+	}
+	if status == http.StatusOK {
+		_ = json.Unmarshal(body, &created)
+	}
+	switch {
+	case status == http.StatusOK && created.Status == "ACTIVE":
+		return nil
+	case status == http.StatusOK && created.RequestID != "":
+		// fall through to polling
+	case status == http.StatusForbidden && errorCodeIs(body, "SESSION_RENEW_DENIED"):
+		return errSessionRenewDenied
+	case status == http.StatusNotFound:
+		return sessionRenewFailure("server does not support session renewal; update the server or pair a new client")
+	case status == http.StatusUnauthorized:
+		return sessionRenewAuthFailure("session is no longer renewable; run racg login with a new pairing code")
+	default:
+		return &httpStatusError{StatusCode: status, Body: "session renewal failed: " + strings.TrimSpace(string(body))}
+	}
+
+	deadline := time.Now().Add(sessionRenewWait)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if c.notice != nil {
+		minutes := int(time.Until(deadline).Round(time.Minute) / time.Minute)
+		if minutes < 1 {
+			minutes = 1
+		}
+		fmt.Fprintf(c.notice, "session expired; asking the operator to extend it in RACG (up to %d minutes)\n", minutes)
+	}
+	ticker := time.NewTicker(c.renewPollInterval())
+	defer ticker.Stop()
+	for {
+		if !time.Now().Before(deadline) {
+			return sessionRenewFailure("timed out waiting for session renewal; ask the operator to extend the session in RACG")
+		}
+
+		status, body, err := c.rawRequest(ctx, http.MethodGet, "/v1/session/renewal/"+url.PathEscape(created.RequestID), nil)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !time.Now().Before(deadline) {
+				return sessionRenewFailure("timed out waiting for session renewal; ask the operator to extend the session in RACG")
+			}
+			// A dropped poll is not a denied renewal: keep observing until the
+			// deadline, exactly like request wait reconnects.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ticker.C:
+			}
+			continue
+		}
+		var current struct {
+			Status string `json:"status"`
+		}
+		if status == http.StatusOK {
+			_ = json.Unmarshal(body, &current)
+		}
+		switch {
+		case status == http.StatusOK && current.Status == "APPROVED":
+			if c.notice != nil {
+				fmt.Fprintln(c.notice, "session extended; resuming")
+			}
+			return nil
+		case status == http.StatusOK && current.Status == "DENIED":
+			return errSessionRenewDenied
+		case status == http.StatusOK && current.Status == "PENDING_APPROVAL":
+			// keep waiting
+		case status == http.StatusUnauthorized:
+			return sessionRenewAuthFailure("session is no longer renewable; run racg login with a new pairing code")
+		case status == http.StatusNotFound:
+			return sessionRenewFailure("renewal request not found; ask the operator to extend the session in RACG")
+		case status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500:
+			// Transient server/proxy failure: keep observing until deadline.
+		default:
+			return &httpStatusError{StatusCode: status, Body: "renewal status failed: " + strings.TrimSpace(string(body))}
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 func printRequestResult(w io.Writer, rec requestStatusResp) {

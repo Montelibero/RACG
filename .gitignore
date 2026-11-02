@@ -7,3 +7,5 @@ belief_map.sexp
 .codespaces/
 .codespaces-cache/
 .tmp/
+dist/
+docs/drafts/

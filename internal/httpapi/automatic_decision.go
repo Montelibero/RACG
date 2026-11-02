@@ -31,6 +31,12 @@ func (a *API) approveByRule(ctx context.Context, id string) (string, error) {
 		a.reqsMu.Unlock()
 		return rec.Status, err
 	}
+	// A renewal is an authorization prompt, never an operation: no rule may
+	// auto-approve it, and it never enters the executor.
+	if op.Type == "session.renew" {
+		a.reqsMu.Unlock()
+		return rec.Status, nil
+	}
 	op = rules.CanonicalizeOpPath(op)
 	match, allowed := a.rules.Match(rec.SessionID, op)
 	if !allowed {

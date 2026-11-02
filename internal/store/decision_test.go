@@ -134,3 +134,27 @@ func TestCommitPendingDecisionConcurrent(t *testing.T) {
 		t.Fatalf("successes=%d conflicts=%d", successes, conflicts)
 	}
 }
+
+func TestOverrideDecisionReplacesApprovedDecision(t *testing.T) {
+	s, _ := pendingDecisionStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := s.CommitPendingDecision(ctx, Decision{
+		RequestID: "request", Decision: "ALLOW_ONCE", DecisionSource: "tui", DecidedAt: now,
+	}, nil); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if err := s.OverrideDecision(ctx, "request", "DENIED", Decision{
+		RequestID: "request", Decision: "DENY", DecisionSource: "tui-recovery", DecidedAt: now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("override: %v", err)
+	}
+	request, err := s.GetRequest(ctx, "request")
+	if err != nil || request.Status != "DENIED" {
+		t.Fatalf("request=%+v err=%v", request, err)
+	}
+	decision, err := s.GetDecision(ctx, "request")
+	if err != nil || decision.Decision != "DENY" || decision.DecisionSource != "tui-recovery" {
+		t.Fatalf("decision=%+v err=%v", decision, err)
+	}
+}

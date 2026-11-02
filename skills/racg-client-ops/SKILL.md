@@ -28,6 +28,7 @@ Manual approval and denial are local to the server TUI, or performed by an enrol
    - Treat a client/server version warning from `racg login` as a recommendation, not a login failure. Ask the user before updating either side.
    - Otherwise check `racg session status`.
    - Do not expose saved tokens in chat or logs.
+   - If a command reports an expired session, the CLI creates a `session.renew` prompt, prints `session expired; asking the operator to extend it in RACG`, and retries automatically. Wait for the extension; do not run `racg login` while the prompt is pending. If the operator denies it, stop and ask for a new pairing code.
 2. Submit commands with `racg run -- <argv...>`.
    - Use `--no-wait` for long-running commands or when the user wants to approve in TUI first.
    - Use `--wait-timeout` for bounded waits.

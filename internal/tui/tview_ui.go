@@ -152,18 +152,24 @@ type uiState struct {
 	focus []tview.Primitive
 
 	// Selected IDs.
-	selectedPending    string
-	pendingDetailsID   string
-	pendingDetailsText string
-	selectedJob        string
-	pendingIDs         []string
-	jobIDs             []string
-	jobListSig         string
-	showAllJobs        bool
-	activeMainTab      string
-	pairingAutoSwitch  bool
-	serverFocus        []tview.Primitive
-	serverUpdate       serverUpdateStatus
+	selectedPending      string
+	selectedPendingRenew bool
+	pendingDetailsID     string
+	pendingDetailsText   string
+	selectedJob          string
+	pendingIDs           []string
+	pendingRenew         []bool
+	pendingOnceBtn       *tview.Button
+	pendingSessBtn       *tview.Button
+	pendingAlwaysBtn     *tview.Button
+	pendingHint          *tview.TextView
+	jobIDs               []string
+	jobListSig           string
+	showAllJobs          bool
+	activeMainTab        string
+	pairingAutoSwitch    bool
+	serverFocus          []tview.Primitive
+	serverUpdate         serverUpdateStatus
 
 	// Optional page refresh hooks (for non-dashboard pages).
 	rulesRefresh   func()
@@ -269,6 +275,18 @@ func (s *uiState) handleGlobalInput(app *tview.Application, pages *tview.Pages, 
 }
 
 func (s *uiState) handlePendingActionHotkey(app *tview.Application, pages *tview.Pages, ev *tcell.EventKey) bool {
+	if s.selectedPendingRenew {
+		switch hotkeyRune(ev.Rune()) {
+		case 'a':
+			s.doDecision("ALLOW_ONCE")
+			return true
+		case 'd':
+			s.doDecision("DENY")
+			return true
+		default:
+			return false
+		}
+	}
 	switch hotkeyRune(ev.Rune()) {
 	case 'a':
 		if unicode.IsUpper(ev.Rune()) {
@@ -1058,6 +1076,7 @@ func (s *uiState) refreshPending() {
 
 	s.pendingList.Clear()
 	s.pendingIDs = s.pendingIDs[:0]
+	s.pendingRenew = s.pendingRenew[:0]
 	for _, it := range items {
 		if filter != "" {
 			hay := strings.ToLower(it.ClientID + " " + it.Summary + " " + strings.Join(it.RiskFlags, " "))
@@ -1065,26 +1084,56 @@ func (s *uiState) refreshPending() {
 				continue
 			}
 		}
-		label := fmt.Sprintf("%s · %s · %s", trimTime(it.CreatedAt), it.ClientID, it.Summary)
+		label := fmt.Sprintf("%s · %s · %s", trimTime(it.CreatedAt), it.ClientID, tview.Escape(it.Summary))
 		if len(it.RiskFlags) > 0 {
 			label += "  [" + strings.Join(it.RiskFlags, ",") + "]"
 		}
 		s.pendingIDs = append(s.pendingIDs, it.ID)
+		s.pendingRenew = append(s.pendingRenew, it.IsSessionRenew)
 		s.pendingList.AddItem(label, "", 0, nil)
 	}
 	if s.pendingList.GetItemCount() == 0 {
 		s.selectedPending = ""
+		s.selectedPendingRenew = false
 		s.details.SetText("")
+		s.refreshPendingActions()
 		return
 	}
 	idx := pendingSelectionIndex(s.pendingIDs, prevSelectedID, prevIndex)
 	if idx < 0 {
 		s.selectedPending = ""
+		s.selectedPendingRenew = false
 		s.details.SetText("")
+		s.refreshPendingActions()
 		return
 	}
 	s.selectedPending = s.pendingIDs[idx]
+	s.selectedPendingRenew = idx < len(s.pendingRenew) && s.pendingRenew[idx]
 	s.pendingList.SetCurrentItem(idx)
+	s.refreshPendingActions()
+}
+
+// refreshPendingActions keeps the decision row honest: a session renewal has
+// only Extend and Deny, never reusable-rule scopes.
+func (s *uiState) refreshPendingActions() {
+	if s.pendingOnceBtn == nil {
+		return
+	}
+	if s.selectedPendingRenew {
+		s.pendingOnceBtn.SetLabel("Extend").SetDisabled(false)
+		s.pendingSessBtn.SetLabel("Allow session").SetDisabled(true)
+		s.pendingAlwaysBtn.SetLabel("Allow always").SetDisabled(true)
+		if s.pendingHint != nil {
+			s.pendingHint.SetText("Session expired. Actions: a extend | d deny | mouse")
+		}
+		return
+	}
+	s.pendingOnceBtn.SetLabel("Allow once").SetDisabled(false)
+	s.pendingSessBtn.SetLabel("Allow session").SetDisabled(false)
+	s.pendingAlwaysBtn.SetLabel("Allow always").SetDisabled(false)
+	if s.pendingHint != nil {
+		s.pendingHint.SetText(pendingActionHint())
+	}
 }
 
 func pendingSelectionIndex(ids []string, prevSelectedID string, prevIndex int) int {
@@ -1409,12 +1458,16 @@ func buildDashboardPage(app *tview.Application, pages *tview.Pages, s *uiState, 
 	center.SetBorder(true).SetTitle("Request details")
 	center.AddItem(s.details, 0, 1, false)
 	actionHint := tview.NewTextView().SetDynamicColors(false).SetText(pendingActionHint())
+	s.pendingHint = actionHint
 	center.AddItem(actionHint, 1, 0, false)
 
 	btnOnce := tview.NewButton("Allow once").SetSelectedFunc(func() { s.doDecision("ALLOW_ONCE") })
 	btnSess := tview.NewButton("Allow session").SetSelectedFunc(func() { s.openRuleScopeOverlay(app, pages, "ALLOW_SESSION") })
 	btnAlways := tview.NewButton("Allow always").SetSelectedFunc(func() { s.openRuleScopeOverlay(app, pages, "ALLOW_ALWAYS") })
 	btnDeny := tview.NewButton("Deny").SetSelectedFunc(func() { s.doDecision("DENY") })
+	s.pendingOnceBtn = btnOnce
+	s.pendingSessBtn = btnSess
+	s.pendingAlwaysBtn = btnAlways
 	btnRow := tview.NewFlex().SetDirection(tview.FlexColumn).
 		AddItem(btnOnce, 0, 1, false).
 		AddItem(btnSess, 0, 1, false).
@@ -1439,9 +1492,14 @@ func buildDashboardPage(app *tview.Application, pages *tview.Pages, s *uiState, 
 
 	s.pendingList.SetChangedFunc(func(index int, _, _ string, _ rune) {
 		if index < 0 || index >= len(s.pendingIDs) {
+			s.selectedPending = ""
+			s.selectedPendingRenew = false
+			s.refreshPendingActions()
 			return
 		}
 		s.selectedPending = s.pendingIDs[index]
+		s.selectedPendingRenew = index < len(s.pendingRenew) && s.pendingRenew[index]
+		s.refreshPendingActions()
 		s.refreshDetails(s.selectedPending)
 	})
 
@@ -1523,9 +1581,18 @@ func (s *uiState) tryStartDecision(decision string, queue func(func())) bool {
 	}
 
 	requestID := s.selectedPending
+	isRenewal := s.selectedPendingRenew
+	isExtend := isRenewal && decision != "DENY"
 	s.decisionInFlight = true
 	s.decisionGuardTil = time.Now().Add(maxInputEventAge)
-	s.toastText = fmt.Sprintf("Applying %s to %s...", strings.ToLower(decision), requestID)
+	switch {
+	case isExtend:
+		s.toastText = fmt.Sprintf("Extending session for %s...", requestID)
+	case isRenewal:
+		s.toastText = fmt.Sprintf("Denying session renewal for %s...", requestID)
+	default:
+		s.toastText = fmt.Sprintf("Applying %s to %s...", strings.ToLower(decision), requestID)
+	}
 	s.toastUntil = time.Now().Add(10 * time.Second)
 	s.refreshStatus()
 
@@ -1534,11 +1601,27 @@ func (s *uiState) tryStartDecision(decision string, queue func(func())) bool {
 		queue(func() {
 			s.decisionInFlight = false
 			if err != nil {
-				s.toastText = fmt.Sprintf("Decision failed for %s: %v", requestID, err)
+				switch {
+				case isExtend:
+					s.toastText = fmt.Sprintf("Session extension failed for %s: %v", requestID, err)
+				case isRenewal:
+					s.toastText = fmt.Sprintf("Session denial failed for %s: %v", requestID, err)
+				default:
+					s.toastText = fmt.Sprintf("Decision failed for %s: %v", requestID, err)
+				}
 			} else {
-				s.toastText = fmt.Sprintf("Decision applied to %s", requestID)
+				switch {
+				case isExtend:
+					s.toastText = fmt.Sprintf("Session extended for %s", requestID)
+				case isRenewal:
+					s.toastText = fmt.Sprintf("Session renewal denied for %s", requestID)
+				default:
+					s.toastText = fmt.Sprintf("Decision applied to %s", requestID)
+				}
 				if s.selectedPending == requestID {
 					s.selectedPending = ""
+					s.selectedPendingRenew = false
+					s.refreshPendingActions()
 				}
 			}
 			s.toastUntil = time.Now().Add(5 * time.Second)
@@ -1549,7 +1632,7 @@ func (s *uiState) tryStartDecision(decision string, queue func(func())) bool {
 }
 
 func (s *uiState) openRuleScopeOverlay(app *tview.Application, pages *tview.Pages, decision string) {
-	if s.selectedPending == "" || app == nil || pages == nil {
+	if s.selectedPending == "" || s.selectedPendingRenew || app == nil || pages == nil {
 		return
 	}
 	requestID := s.selectedPending
@@ -1660,6 +1743,8 @@ func (s *uiState) openRuleScopeOverlay(app *tview.Application, pages *tview.Page
 		close()
 		if s.selectedPending == requestID {
 			s.selectedPending = ""
+			s.selectedPendingRenew = false
+			s.refreshPendingActions()
 		}
 		s.refresh()
 	}
@@ -2529,6 +2614,8 @@ func historyOpSummary(opJSON string) string {
 			return op.Type + " " + p.Path + " " + p.Key
 		}
 		return op.Type
+	case "session.renew":
+		return "session renewal"
 	default:
 		if strings.TrimSpace(op.Type) == "" {
 			return "<unknown op>"

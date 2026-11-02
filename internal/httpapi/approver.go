@@ -497,6 +497,22 @@ func (a *API) handleApproverDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	source := "approver:" + input.DeviceID
+	var requestOp rules.Op
+	_ = json.Unmarshal(request.Op, &requestOp)
+	if requestOp.Type == "session.renew" {
+		// A renewal has no operation scope: any allow decision extends the
+		// session and no reusable rule is created.
+		decision := input.Decision
+		if decision == "" {
+			decision = "ALLOW_ONCE"
+		}
+		if err := a.decideInternalWithSource(r.Context(), input.RequestID, decision, claims, nil, source); err != nil {
+			writeDecisionError(w, err, input.RequestID)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "device_id": input.DeviceID, "session_renew": true})
+		return
+	}
 	if input.RuleDuration != "" {
 		// Scoped reusable grant (item 13): one rule per checked scope line,
 		// built exactly like the TUI form does.
@@ -611,11 +627,37 @@ func (a *API) handleApproverSessions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", err.Error(), "")
 		return
 	}
-	sessions := []map[string]any{}
+	// One row per session: the Android list keys items by session_id, so a
+	// session with several tokens must not appear twice. Keep the token with
+	// the longest lifetime (zero expiry wins).
+	best := map[string]auth.Claims{}
+	order := []string{}
 	for _, s := range a.tokens.ListSessions() {
-		entry := map[string]any{"session_id": s.SessionID, "client_id": s.ClientID}
+		if a.sessionEnded(r.Context(), s.SessionID) {
+			continue
+		}
+		cur, seen := best[s.SessionID]
+		if !seen {
+			best[s.SessionID] = s
+			order = append(order, s.SessionID)
+			continue
+		}
+		if !cur.ExpiresAt.IsZero() && (s.ExpiresAt.IsZero() || s.ExpiresAt.After(cur.ExpiresAt)) {
+			best[s.SessionID] = s
+		}
+	}
+	now := time.Now().UTC()
+	sessions := make([]map[string]any, 0, len(order))
+	for _, id := range order {
+		s := best[id]
+		entry := map[string]any{
+			"session_id": s.SessionID,
+			"client_id":  s.ClientID,
+			"expired":    false,
+		}
 		if !s.ExpiresAt.IsZero() {
 			entry["expires_at"] = s.ExpiresAt.UTC().Format(time.RFC3339Nano)
+			entry["expired"] = now.After(s.ExpiresAt)
 		}
 		sessions = append(sessions, entry)
 	}
@@ -634,14 +676,19 @@ func (a *API) handleApproverSessionExtend(w http.ResponseWriter, r *http.Request
 	}
 	input, err := a.authenticateApproverAdmin(body)
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", err.Error(), input.TargetID)
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", err.Error(), "")
+		return
+	}
+	if a.sessionEnded(r.Context(), input.TargetID) {
+		writeError(w, http.StatusConflict, "SESSION_ENDED", "session was ended; pair a new client", "")
 		return
 	}
 	expires, err := a.tokens.ExtendSession(input.TargetID, a.sessionTTL())
 	if err != nil {
-		writeError(w, http.StatusNotFound, "SESSION_NOT_FOUND", err.Error(), input.TargetID)
+		writeError(w, http.StatusNotFound, "SESSION_NOT_FOUND", err.Error(), "")
 		return
 	}
+	a.approvePendingRenewal(r.Context(), input.TargetID, "approver:"+input.DeviceID+":session-extend")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session_id": input.TargetID, "expires_at": expires.UTC().Format(time.RFC3339Nano)})
 }
 
@@ -657,13 +704,10 @@ func (a *API) handleApproverSessionRevoke(w http.ResponseWriter, r *http.Request
 	}
 	input, err := a.authenticateApproverAdmin(body)
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", err.Error(), input.TargetID)
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", err.Error(), "")
 		return
 	}
-	revoked := a.tokens.RevokeSession(input.TargetID)
-	if a.st != nil {
-		_ = a.st.EndSession(r.Context(), input.TargetID, time.Now().UTC())
-	}
+	revoked := a.revokeSession(r.Context(), input.TargetID, "approver:"+input.DeviceID+":revoke")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session_id": input.TargetID, "revoked": revoked})
 }
 

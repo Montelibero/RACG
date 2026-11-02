@@ -32,6 +32,8 @@ func TestOpenAPIDocumentCoversCoreEndpoints(t *testing.T) {
 		"/openapi.json",
 		"/v1/info",
 		"/v1/session/open",
+		"/v1/session/renew",
+		"/v1/session/renewal/{request_id}",
 		"/v1/session/me",
 		"/v1/uploads",
 		"/v1/requests",
@@ -83,7 +85,7 @@ func TestOpenAPIDocumentCoversCoreEndpoints(t *testing.T) {
 	if schemas == nil {
 		t.Fatalf("missing components.schemas")
 	}
-	for _, name := range []string{"CreateRequestRequest", "Op", "CmdRunPayload", "FsUploadPayload", "FsDownloadPayload", "StagedUploadResponse"} {
+	for _, name := range []string{"CreateRequestRequest", "Op", "CmdRunPayload", "FsUploadPayload", "FsDownloadPayload", "StagedUploadResponse", "SessionRenewRequest", "SessionRenewResponse", "SessionRenewalStatusResponse"} {
 		if _, ok := schemas[name]; !ok {
 			t.Fatalf("missing schema %q", name)
 		}

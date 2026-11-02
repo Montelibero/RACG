@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -99,7 +100,7 @@ func (c *FileCmd) runUpload(args []string) int {
 		fmt.Fprintln(c.stderr, err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken)
+	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
 	if err != nil {
 		fmt.Fprintln(c.stderr, err)
 		return 2
@@ -167,7 +168,7 @@ func (c *FileCmd) runDownload(args []string) int {
 		fmt.Fprintln(c.stderr, err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken)
+	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
 	if err != nil {
 		fmt.Fprintln(c.stderr, err)
 		return 2
@@ -211,9 +212,48 @@ type downloadedFile struct {
 }
 
 func (c *racgClient) stageUpload(r io.Reader) (stagedUploadResponse, error) {
+	startPos := int64(0)
+	seekable := false
+	if seeker, ok := r.(io.Seeker); ok {
+		if pos, err := seeker.Seek(0, io.SeekCurrent); err == nil {
+			startPos, seekable = pos, true
+		}
+	}
+	for attempt := 0; ; attempt++ {
+		out, status, body, err := c.stageUploadOnce(r)
+		if err != nil {
+			return stagedUploadResponse{}, err
+		}
+		if status >= 200 && status < 300 {
+			return out, nil
+		}
+		if status == http.StatusUnauthorized && attempt == 0 && isSessionExpiredBody(body) {
+			if !seekable {
+				return stagedUploadResponse{}, fmt.Errorf("session expired and this input stream cannot be retried; rerun the command")
+			}
+			seeker := r.(io.Seeker)
+			if err := c.renewSession(context.Background(), nil); err != nil {
+				return stagedUploadResponse{}, err
+			}
+			if _, err := seeker.Seek(startPos, io.SeekStart); err != nil {
+				return stagedUploadResponse{}, fmt.Errorf("rewind input after session renewal: %w", err)
+			}
+			continue
+		}
+		if status == http.StatusUnauthorized && isUnauthorizedBody(body) {
+			return stagedUploadResponse{}, sessionRenewAuthFailure("session is no longer valid; run racg login with a new pairing code")
+		}
+		if status == http.StatusForbidden && errorCodeIs(body, "SESSION_ENDED") {
+			return stagedUploadResponse{}, errSessionEnded
+		}
+		return stagedUploadResponse{}, fmt.Errorf("http %d: %s", status, strings.TrimSpace(string(body)))
+	}
+}
+
+func (c *racgClient) stageUploadOnce(r io.Reader) (stagedUploadResponse, int, []byte, error) {
 	req, err := http.NewRequest(http.MethodPost, c.baseURL+"/v1/uploads", r)
 	if err != nil {
-		return stagedUploadResponse{}, err
+		return stagedUploadResponse{}, 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/octet-stream")
@@ -221,61 +261,86 @@ func (c *racgClient) stageUpload(r io.Reader) (stagedUploadResponse, error) {
 	client.Timeout = 0
 	resp, err := client.Do(req)
 	if err != nil {
-		return stagedUploadResponse{}, err
+		return stagedUploadResponse{}, 0, nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
-		return stagedUploadResponse{}, fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return stagedUploadResponse{}, resp.StatusCode, b, nil
 	}
 	var out stagedUploadResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return stagedUploadResponse{}, err
+		return stagedUploadResponse{}, resp.StatusCode, nil, err
 	}
 	if out.UploadID == "" || out.SHA256 == "" {
-		return stagedUploadResponse{}, fmt.Errorf("server response missing upload metadata")
+		return stagedUploadResponse{}, resp.StatusCode, nil, fmt.Errorf("server response missing upload metadata")
 	}
-	return out, nil
+	return out, resp.StatusCode, nil, nil
 }
 
 func (c *racgClient) downloadRequestFile(requestID, destination string, replace bool) (downloadedFile, error) {
+	for attempt := 0; ; attempt++ {
+		out, status, body, err := c.downloadRequestFileOnce(requestID, destination, replace)
+		if err != nil {
+			return downloadedFile{}, err
+		}
+		if status >= 200 && status < 300 {
+			return out, nil
+		}
+		if status == http.StatusUnauthorized && attempt == 0 && isSessionExpiredBody(body) {
+			if err := c.renewSession(context.Background(), nil); err != nil {
+				return downloadedFile{}, err
+			}
+			continue
+		}
+		if status == http.StatusUnauthorized && isUnauthorizedBody(body) {
+			return downloadedFile{}, sessionRenewAuthFailure("session is no longer valid; run racg login with a new pairing code")
+		}
+		if status == http.StatusForbidden && errorCodeIs(body, "SESSION_ENDED") {
+			return downloadedFile{}, errSessionEnded
+		}
+		return downloadedFile{}, fmt.Errorf("http %d: %s", status, strings.TrimSpace(string(body)))
+	}
+}
+
+func (c *racgClient) downloadRequestFileOnce(requestID, destination string, replace bool) (downloadedFile, int, []byte, error) {
 	req, err := http.NewRequest(http.MethodGet, c.baseURL+"/v1/requests/"+requestID+"/file", nil)
 	if err != nil {
-		return downloadedFile{}, err
+		return downloadedFile{}, 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	client := *c.http
 	client.Timeout = 0
 	resp, err := client.Do(req)
 	if err != nil {
-		return downloadedFile{}, err
+		return downloadedFile{}, 0, nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
-		return downloadedFile{}, fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return downloadedFile{}, resp.StatusCode, b, nil
 	}
 	wantHash := strings.TrimSpace(resp.Header.Get("X-RACG-SHA256"))
 	if len(wantHash) != sha256.Size*2 {
-		return downloadedFile{}, errors.New("server response missing valid X-RACG-SHA256")
+		return downloadedFile{}, resp.StatusCode, nil, errors.New("server response missing valid X-RACG-SHA256")
 	}
 	mode := os.FileMode(0o644)
 	if value := strings.TrimSpace(resp.Header.Get("X-RACG-Mode")); value != "" {
 		mode, err = parseCLIFileMode(value)
 		if err != nil {
-			return downloadedFile{}, err
+			return downloadedFile{}, resp.StatusCode, nil, err
 		}
 	}
 	dir := filepath.Dir(destination)
 	tmp, err := os.CreateTemp(dir, ".racg-download-*")
 	if err != nil {
-		return downloadedFile{}, err
+		return downloadedFile{}, resp.StatusCode, nil, err
 	}
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
 	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
-		return downloadedFile{}, err
+		return downloadedFile{}, resp.StatusCode, nil, err
 	}
 	h := sha256.New()
 	n, copyErr := io.Copy(io.MultiWriter(tmp, h), resp.Body)
@@ -286,25 +351,25 @@ func (c *racgClient) downloadRequestFile(requestID, destination string, replace 
 		copyErr = closeErr
 	}
 	if copyErr != nil {
-		return downloadedFile{}, copyErr
+		return downloadedFile{}, resp.StatusCode, nil, copyErr
 	}
 	gotHash := hex.EncodeToString(h.Sum(nil))
 	if gotHash != wantHash {
-		return downloadedFile{}, fmt.Errorf("download checksum mismatch: got %s want %s", gotHash, wantHash)
+		return downloadedFile{}, resp.StatusCode, nil, fmt.Errorf("download checksum mismatch: got %s want %s", gotHash, wantHash)
 	}
 	if replace {
 		if err := os.Rename(tmpPath, destination); err != nil {
-			return downloadedFile{}, err
+			return downloadedFile{}, resp.StatusCode, nil, err
 		}
 	} else {
 		if err := os.Link(tmpPath, destination); err != nil {
-			return downloadedFile{}, fmt.Errorf("create local destination without replacing it: %w", err)
+			return downloadedFile{}, resp.StatusCode, nil, fmt.Errorf("create local destination without replacing it: %w", err)
 		}
 		if err := os.Remove(tmpPath); err != nil {
-			return downloadedFile{}, err
+			return downloadedFile{}, resp.StatusCode, nil, err
 		}
 	}
-	return downloadedFile{Size: n, SHA256: gotHash}, nil
+	return downloadedFile{Size: n, SHA256: gotHash}, resp.StatusCode, nil, nil
 }
 
 func parseCLIFileMode(value string) (os.FileMode, error) {
@@ -386,7 +451,7 @@ func (c *FileCmd) submitFileRequest(host, token, name string, noWait bool, pollI
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken)
+	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
@@ -484,6 +549,9 @@ Patch plain text files through RACG approval with a unified diff:
 Transfer binary or large files without putting their content in JSON:
   racg file upload <local-path> <remote-path> [--mode 0644]
   racg file download <remote-path> <local-path> [--force]
+
+An expired session during upload or download asks the TUI/phone to extend it,
+then retries automatically.
 
 Underlying operations:
   read     -> fs.read

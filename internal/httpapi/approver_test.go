@@ -772,3 +772,139 @@ func TestApproverHistoryIncludesExecutionResult(t *testing.T) {
 	}
 	t.Fatalf("history has no result for %s: %s", pending.ID, rw.Body.String())
 }
+
+func TestApproverDecisionExtendsSessionRenewal(t *testing.T) {
+	api, st, _ := newApproverTestAPI(t)
+	expired, _ := api.tokens.Issue("session", "client", time.Millisecond)
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, err := api.tokens.Verify(expired); err == auth.ErrSessionExpired {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("token did not expire")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	rw := serveRenew(t, api, http.MethodPost, "/v1/session/renew", expired, nil)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("renew: %d %s", rw.Code, rw.Body.String())
+	}
+	var created struct {
+		RequestID string `json:"request_id"`
+	}
+	_ = json.Unmarshal(rw.Body.Bytes(), &created)
+
+	var renewal ApproverRequest
+	for _, p := range api.PendingForApprover() {
+		if p.ID == created.RequestID {
+			renewal = p
+		}
+	}
+	if renewal.ID == "" {
+		t.Fatalf("renewal is missing from the approver pending list")
+	}
+
+	device := newApproverTestDevice(t, "dev-renew")
+	if rw := serveApprover(t, api, device.pairRequest(t, api, api.serverName, approverTokenHex(api))); rw.Code != http.StatusOK {
+		t.Fatalf("pairing: %d %s", rw.Code, rw.Body.String())
+	}
+	rw = serveApprover(t, api, device.decisionRequest(t, api, api.serverName, renewal.ID, renewal.OpSHA256, "ALLOW_ONCE"))
+	if rw.Code != http.StatusOK {
+		t.Fatalf("approver extend: %d %s", rw.Code, rw.Body.String())
+	}
+	if rw := serveRenew(t, api, http.MethodGet, "/v1/session/me", expired, nil); rw.Code != http.StatusOK {
+		t.Fatalf("token after approver extend: %d %s", rw.Code, rw.Body.String())
+	}
+	request, err := st.GetRequest(context.Background(), renewal.ID)
+	if err != nil || request.Status != "APPROVED" {
+		t.Fatalf("request after approver extend=%+v err=%v", request, err)
+	}
+}
+
+func TestApproverSessionExtendWorksForExpiredAndRejectsEnded(t *testing.T) {
+	api, _, _ := newApproverTestAPI(t)
+	expired, _ := api.tokens.Issue("session", "client", time.Millisecond)
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, err := api.tokens.Verify(expired); err == auth.ErrSessionExpired {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("token did not expire")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	device := newApproverTestDevice(t, "dev-admin")
+	if rw := serveApprover(t, api, device.pairRequest(t, api, api.serverName, approverTokenHex(api))); rw.Code != http.StatusOK {
+		t.Fatalf("pairing: %d %s", rw.Code, rw.Body.String())
+	}
+
+	rw := serveApprover(t, api, device.adminRequest(t, api, "sessions.extend", "session", "/v1/approver/sessions/extend"))
+	if rw.Code != http.StatusOK {
+		t.Fatalf("extend expired: %d %s", rw.Code, rw.Body.String())
+	}
+	if rw := serveRenew(t, api, http.MethodGet, "/v1/session/me", expired, nil); rw.Code != http.StatusOK {
+		t.Fatalf("token after phone extend: %d %s", rw.Code, rw.Body.String())
+	}
+
+	rw = serveApprover(t, api, device.adminRequest(t, api, "sessions.revoke", "session", "/v1/approver/sessions/revoke"))
+	if rw.Code != http.StatusOK {
+		t.Fatalf("revoke: %d %s", rw.Code, rw.Body.String())
+	}
+	rw = serveApprover(t, api, device.adminRequest(t, api, "sessions.extend", "session", "/v1/approver/sessions/extend"))
+	if rw.Code != http.StatusConflict || !strings.Contains(rw.Body.String(), "SESSION_ENDED") {
+		t.Fatalf("extend ended: %d %s", rw.Code, rw.Body.String())
+	}
+}
+
+func TestApproverDecisionDeniesSessionRenewal(t *testing.T) {
+	api, st, _ := newApproverTestAPI(t)
+	expired, _ := api.tokens.Issue("session", "client", time.Millisecond)
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, err := api.tokens.Verify(expired); err == auth.ErrSessionExpired {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("token did not expire")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	rw := serveRenew(t, api, http.MethodPost, "/v1/session/renew", expired, nil)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("renew: %d %s", rw.Code, rw.Body.String())
+	}
+	var created struct {
+		RequestID string `json:"request_id"`
+	}
+	_ = json.Unmarshal(rw.Body.Bytes(), &created)
+	var renewal ApproverRequest
+	for _, p := range api.PendingForApprover() {
+		if p.ID == created.RequestID {
+			renewal = p
+		}
+	}
+	if renewal.ID == "" {
+		t.Fatalf("renewal is missing from the approver pending list")
+	}
+
+	device := newApproverTestDevice(t, "dev-deny-renew")
+	if rw := serveApprover(t, api, device.pairRequest(t, api, api.serverName, approverTokenHex(api))); rw.Code != http.StatusOK {
+		t.Fatalf("pairing: %d %s", rw.Code, rw.Body.String())
+	}
+	rw = serveApprover(t, api, device.decisionRequest(t, api, api.serverName, renewal.ID, renewal.OpSHA256, "DENY"))
+	if rw.Code != http.StatusOK {
+		t.Fatalf("approver deny: %d %s", rw.Code, rw.Body.String())
+	}
+	request, err := st.GetRequest(context.Background(), renewal.ID)
+	if err != nil || request.Status != "DENIED" {
+		t.Fatalf("request after deny=%+v err=%v", request, err)
+	}
+	if rw := serveRenew(t, api, http.MethodGet, "/v1/session/me", expired, nil); rw.Code != http.StatusForbidden || !strings.Contains(rw.Body.String(), "SESSION_ENDED") {
+		t.Fatalf("ended auth status=%d body=%s", rw.Code, rw.Body.String())
+	}
+}

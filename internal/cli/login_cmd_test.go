@@ -109,6 +109,7 @@ func TestCLILoginHelpExplainsProfilesAndVersionWarnings(t *testing.T) {
 		"profile name is derived from the host",
 		"never contacts GitHub",
 		"never blocks login",
+		"expired idle session is renewed by the next operational command",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("help missing %q:\n%s", want, out.String())

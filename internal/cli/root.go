@@ -180,6 +180,10 @@ config helpers:
   racg config set /etc/netplan/60-static.yaml network '{"version":2}' --format yaml --type json --create
 
 auth:
+  an expired idle session asks the TUI/phone to extend it and retries the
+  original operation automatically; the same session id keeps ALLOW_SESSION
+  rules and request history. Deny is final: pair a new client.
+  racg session status reports EXPIRED or ENDED without prompting.
   most client commands accept --name, --host and --token, or use
   RACG_CLIENT_NAME/RACG_HOST/RACG_TOKEN.
   client profiles are stored in ~/.config/racg/clients/.

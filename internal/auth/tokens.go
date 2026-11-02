@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 )
+
 // Token roles. Operator tokens audit every request (the current
 // single-client model); agent tokens — minted through the pairing flow —
 // only ever see their own session's requests.
@@ -29,6 +30,10 @@ type Claims struct {
 // operator.
 func (c Claims) IsOperator() bool { return c.Role != RoleAgent }
 
+// RenewableWindow is how long an expired token stays known to the server.
+// Within it, an operator can extend the session instead of forcing a new
+// pairing code. After it, the record is collected and the token is unknown.
+const RenewableWindow = 30 * 24 * time.Hour
 
 // tokenRecord keeps the per-token TTL so Verify can slide the expiry.
 // ttl <= 0 means the token never expires.
@@ -126,6 +131,10 @@ func (m *TokenManager) IssueWithRole(sessionID, clientID string, ttl time.Durati
 // Verify validates the token. A token with a zero ExpiresAt never
 // expires; otherwise every successful verify slides the deadline out by
 // the token's own TTL (only tokens issued with ttl > 0 slide).
+//
+// An expired token stays in the manager for RenewableWindow so the operator
+// can extend its session. Only after that window is it collected; a
+// collected or revoked token answers ErrUnauthorized.
 func (m *TokenManager) Verify(token string) (Claims, error) {
 	hash := HashToken(token)
 
@@ -138,10 +147,12 @@ func (m *TokenManager) Verify(token string) (Claims, error) {
 	}
 	now := m.clock.Now()
 	if !rec.claims.ExpiresAt.IsZero() && now.After(rec.claims.ExpiresAt) {
-		// Lazy cleanup on verify.
-		delete(m.tokens, hash)
-		if fn := m.onChange; fn != nil {
-			fn(hash, rec.claims, true)
+		if now.After(rec.claims.ExpiresAt.Add(RenewableWindow)) {
+			delete(m.tokens, hash)
+			if fn := m.onChange; fn != nil {
+				fn(hash, rec.claims, true)
+			}
+			return Claims{}, ErrUnauthorized
 		}
 		return Claims{}, ErrSessionExpired
 	}
@@ -155,10 +166,37 @@ func (m *TokenManager) Verify(token string) (Claims, error) {
 	return rec.claims, nil
 }
 
+// Inspect returns claims for a known token without validating or sliding its
+// expiry. expired reports that the token is past its deadline but still
+// inside RenewableWindow. Unknown or collected tokens return ErrUnauthorized.
+func (m *TokenManager) Inspect(token string) (claims Claims, expired bool, err error) {
+	hash := HashToken(token)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	rec, ok := m.tokens[hash]
+	if !ok {
+		return Claims{}, false, ErrUnauthorized
+	}
+	now := m.clock.Now()
+	if rec.claims.ExpiresAt.IsZero() || !now.After(rec.claims.ExpiresAt) {
+		return rec.claims, false, nil
+	}
+	if now.After(rec.claims.ExpiresAt.Add(RenewableWindow)) {
+		delete(m.tokens, hash)
+		if fn := m.onChange; fn != nil {
+			fn(hash, rec.claims, true)
+		}
+		return Claims{}, false, ErrUnauthorized
+	}
+	return rec.claims, true, nil
+}
+
 // Extend moves a valid token's expiry to now+ttl (clears it when
 // ttl <= 0), re-arms its sliding TTL and returns the new expiry.
-// Unknown tokens fail with ErrUnauthorized, expired ones with
-// ErrSessionExpired.
+// Unknown tokens fail with ErrUnauthorized. Expired tokens stay extendable
+// inside RenewableWindow; beyond it they are collected and fail too.
 func (m *TokenManager) Extend(token string, ttl time.Duration) (time.Time, error) {
 	if ttl < 0 {
 		ttl = 0
@@ -174,11 +212,13 @@ func (m *TokenManager) Extend(token string, ttl time.Duration) (time.Time, error
 	}
 	now := m.clock.Now()
 	if !rec.claims.ExpiresAt.IsZero() && now.After(rec.claims.ExpiresAt) {
-		delete(m.tokens, hash)
-		if fn := m.onChange; fn != nil {
-			fn(hash, rec.claims, true)
+		if now.After(rec.claims.ExpiresAt.Add(RenewableWindow)) {
+			delete(m.tokens, hash)
+			if fn := m.onChange; fn != nil {
+				fn(hash, rec.claims, true)
+			}
+			return time.Time{}, ErrUnauthorized
 		}
-		return time.Time{}, ErrSessionExpired
 	}
 	rec.ttl = ttl
 	if ttl == 0 {
@@ -231,20 +271,39 @@ func (m *TokenManager) RevokeSession(sessionID string) int {
 	return n
 }
 
-// ListSessions returns the claims of every tracked token, including
-// expired ones that have not been verified (and thus collected) yet.
+// ListSessions returns the claims of every tracked token, including expired
+// ones that are still renewable. Tokens older than RenewableWindow are
+// collected here so they do not linger forever.
 func (m *TokenManager) ListSessions() []Claims {
 	m.mu.Lock()
+	now := m.clock.Now()
 	out := make([]Claims, 0, len(m.tokens))
-	for _, rec := range m.tokens {
+	type removed struct {
+		hash   string
+		claims Claims
+	}
+	var deletions []removed
+	for hash, rec := range m.tokens {
+		if !rec.claims.ExpiresAt.IsZero() && now.After(rec.claims.ExpiresAt.Add(RenewableWindow)) {
+			delete(m.tokens, hash)
+			deletions = append(deletions, removed{hash: hash, claims: rec.claims})
+			continue
+		}
 		out = append(out, rec.claims)
 	}
+	fn := m.onChange
 	m.mu.Unlock()
+	if fn != nil {
+		for _, d := range deletions {
+			fn(d.hash, d.claims, true)
+		}
+	}
 	return out
 }
 
 // ExtendSession slides every token of the session to now+ttl (clears
-// the expiry when ttl <= 0) and returns the new expiry. Unknown
+// the expiry when ttl <= 0) and returns the new expiry. Expired tokens stay
+// extendable inside RenewableWindow; beyond it they are collected. Unknown
 // sessions fail with ErrSessionNotFound.
 func (m *TokenManager) ExtendSession(sessionID string, ttl time.Duration) (time.Time, error) {
 	if ttl < 0 {
@@ -258,9 +317,17 @@ func (m *TokenManager) ExtendSession(sessionID string, ttl time.Duration) (time.
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	now := m.clock.Now()
 	n := 0
 	for hash, rec := range m.tokens {
 		if rec.claims.SessionID != sessionID {
+			continue
+		}
+		if !rec.claims.ExpiresAt.IsZero() && now.After(rec.claims.ExpiresAt.Add(RenewableWindow)) {
+			delete(m.tokens, hash)
+			if fn := m.onChange; fn != nil {
+				fn(hash, rec.claims, true)
+			}
 			continue
 		}
 		rec.ttl = ttl

@@ -119,6 +119,15 @@ func (e *Engine) RemoveSessionRule(sessionID, ruleID string) bool {
 	return false
 }
 
+// DropSession removes every in-memory rule of a session. It is used when the
+// session is ended (for example, a denied renewal) so its grants cannot be
+// revived by a later request.
+func (e *Engine) DropSession(sessionID string) {
+	e.mu.Lock()
+	delete(e.sessionRules, sessionID)
+	e.mu.Unlock()
+}
+
 func (e *Engine) SessionRulesSnapshot() map[string][]Rule {
 	e.mu.Lock()
 	defer e.mu.Unlock()

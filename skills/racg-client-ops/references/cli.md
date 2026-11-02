@@ -48,6 +48,23 @@ RACG_CLIENT_NAME=prod racg session status
 RACG_HOST=http://127.0.0.1:8777 RACG_TOKEN=... racg request logs <id> --live
 ```
 
+### Expired session renewal
+
+When an idle session expires, every client command that hits `401 SESSION_EXPIRED` creates one `session.renew` prompt and waits up to 10 minutes:
+
+```text
+session expired; asking the operator to extend it in RACG (up to 10 minutes)
+```
+
+The operator approves `Extend` in the TUI or on the phone. The CLI then prints `session extended; resuming` and repeats the original request with the same token. The session id does not change, so `ALLOW_SESSION` rules and `racg request list` stay valid.
+
+- Do not run `racg login` while the renewal prompt is pending.
+- `Deny` is final for that session. The CLI reports `session renewal was denied`; ask the operator for a new pairing code instead of retrying in a loop.
+- A renewal prompt is never auto-approved and approving it never runs a command.
+- Expired tokens stay renewable for 30 days.
+- `racg session status` reports `EXPIRED` or `ENDED` without prompting. Use it for a
+  diagnostic check; the next operational command triggers the prompt.
+
 ## Run
 
 Submit and wait:

@@ -268,3 +268,11 @@ func TestCLIFileUsageDocumentsReadAndPatch(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIFileHelpExplainsSessionRenewal(t *testing.T) {
+	var out, errOut bytes.Buffer
+	_ = NewRoot(&out, &errOut).Run([]string{"file", "--help"})
+	if !strings.Contains(errOut.String(), "expired session during upload or download") {
+		t.Fatalf("file help missing renewal note:\n%s", errOut.String())
+	}
+}

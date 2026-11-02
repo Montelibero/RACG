@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/itolstov/racg/internal/rules"
 )
@@ -55,6 +56,47 @@ func (s *Store) CommitPendingDecision(ctx context.Context, d Decision, persisten
 		if err := insertAlwaysRule(ctx, tx, rule, d.DecidedAt); err != nil {
 			return err
 		}
+	}
+	return tx.Commit()
+}
+
+// OverrideDecision replaces the persisted decision after a post-commit
+// failure, for example a renewal whose token turned out to be non-extendable.
+// Unlike CommitPendingDecision it accepts any current request status, because
+// the caller is correcting a decision it already saved.
+func (s *Store) OverrideDecision(ctx context.Context, requestID, status string, d Decision) error {
+	if requestID == "" || status == "" || d.Decision == "" || d.DecisionSource == "" {
+		return errors.New("request, status, decision and source are required")
+	}
+	if d.RequestID != "" && d.RequestID != requestID {
+		return errors.New("decision request id mismatch")
+	}
+	d.RequestID = requestID
+	if d.DecidedAt.IsZero() {
+		d.DecidedAt = time.Now().UTC()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "UPDATE requests SET status = ? WHERE request_id = ?", status, requestID); err != nil {
+		return err
+	}
+	var ruleID sql.NullString
+	if d.RuleID != "" {
+		ruleID = sql.NullString{String: d.RuleID, Valid: true}
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO decisions(request_id, decision, decision_source, decided_at, rule_id)
+VALUES(?, ?, ?, ?, ?)
+ON CONFLICT(request_id) DO UPDATE SET
+  decision = excluded.decision,
+  decision_source = excluded.decision_source,
+  decided_at = excluded.decided_at,
+  rule_id = excluded.rule_id`,
+		d.RequestID, d.Decision, d.DecisionSource, d.DecidedAt.UTC().Format(time.RFC3339Nano), ruleID); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

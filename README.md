@@ -7,6 +7,7 @@ RACG is a local Approval Gateway for privileged operations. A client sends reque
 - HTTP API + WebSocket events
 - Built-in TUI approvals dashboard (mouse + hotkeys)
 - Session pairing with bearer tokens
+- Expired sessions renew through a TUI/phone `Extend` prompt; the same session id keeps session rules
 - Client helpers for login, approve-and-wait command runs, live logs, tail, and cancel
 - Approved binary file upload/download with SHA-256 verification and atomic writes
 - Rule engine (`ALLOW_SESSION` / `ALLOW_ALWAYS`)
@@ -278,6 +279,16 @@ Sessions persist across server restarts (hashed tokens in SQLite), extend on
 activity (sliding expiry) and can be extended or revoked from the phone. Set
 `session_ttl_hours` in the config to change the default 8-hour lifetime
 (`0` = no expiry).
+
+When an idle session expires, `racg` does not force a new pairing code. The
+client submits a `session.renew` prompt to the TUI or enrolled approver,
+waits for the operator to press `Extend`, and then retries the original
+operation with the same token. The session id is preserved, so
+`ALLOW_SESSION` rules and `racg request list` continue as before. Prompt
+approval never runs a command and is never auto-approved. `Deny` is final
+for that session: the next attempt requires a new pairing code. Expired
+tokens stay renewable for 30 days. `racg session status` reports `EXPIRED` or `ENDED`
+without prompting; the next operational command asks for extension.
 
 ### Token roles
 

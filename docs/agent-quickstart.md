@@ -94,6 +94,24 @@ The server performs one non-blocking update check in the background with a three
 
 `racg login` compares the client version with the version returned by the server and prints a recommendation when either side is older. Pairing is never blocked, and this comparison does not contact GitHub.
 
+## Renew An Expired Session
+
+An idle session expires after the server's session TTL (8 hours by default, sliding on activity). The CLI handles it without a new pairing code: it creates a `session.renew` prompt, prints `session expired; asking the operator to extend it in RACG`, waits up to 10 minutes, and retries the original request with the same token.
+
+What the operator sees in the TUI/phone:
+
+```text
+12:04:11 · agent-1 · session expired · next: cmd.run systemctl restart nginx
+[ Extend ]  [ Deny ]
+```
+
+- `Extend` keeps the same `session_id`, so `ALLOW_SESSION` rules and `racg request list` continue.
+- `Deny` is final for that session. The next attempt requires a new pairing code; do not retry in a loop.
+- A renewal prompt is never auto-approved, and approving it runs no command.
+- Expired tokens stay renewable for 30 days.
+- `racg session status` reports `EXPIRED` or `ENDED` without prompting; run a real
+  operation to trigger the extension prompt.
+
 ## 2. Run Commands
 
 Submit a command and wait for terminal status:
@@ -420,6 +438,8 @@ Useful endpoints:
 - `GET /v1/info`
 - `GET /openapi.json`
 - `POST /v1/session/open`
+- `POST /v1/session/renew` — expired session asks for an operator extension
+- `GET /v1/session/renewal/{id}` — poll a pending renewal with the same token
 - `GET /v1/session/me`
 - `POST /v1/uploads`
 - `POST /v1/requests`
@@ -439,4 +459,4 @@ Useful endpoints:
 - `REQUEST_NOT_PENDING`: request was already decided or finished.
 - `REQUEST_NOT_FINISHED`: use `logs --live` or `tail`; final stdout/stderr are not available yet.
 - `ALLOW_ALWAYS_NOT_PERMITTED`: request is dangerous by policy.
-- `401/403`: token expired or invalid; log in again with a fresh pairing code.
+- `401/403`: token expired or invalid. Inside the 30-day renewable window `racg` asks the operator to extend it and retries automatically. If renewal is denied, the session is ended permanently: log in again with a fresh pairing code.

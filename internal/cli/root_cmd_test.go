@@ -49,6 +49,10 @@ func TestRootHelpIncludesFileAndConfigExamples(t *testing.T) {
 		"Server ↑ means an update is available",
 		"Server ↻ means the binary was updated",
 		"Version mismatch warnings are recommendations and never block login",
+		"expired idle session asks the TUI/phone to extend it",
+		"same session id keeps ALLOW_SESSION",
+		"Deny is final: pair a new client",
+		"racg session status reports EXPIRED or ENDED without prompting",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("help missing %q:\n%s", want, got)

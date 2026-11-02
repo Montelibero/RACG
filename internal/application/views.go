@@ -13,6 +13,9 @@ type RequestSummary struct {
 	ClientID  string
 	RiskFlags []string
 	CreatedAt string
+	// IsSessionRenew marks the special session.renew prompt. It grants no
+	// operation: approving it only extends the existing session.
+	IsSessionRenew bool
 }
 
 type ManualRuleInput struct {
@@ -38,6 +41,8 @@ type RequestInfo struct {
 	ClientID  string
 	RiskFlags []string
 	CreatedAt string
+	// IsSessionRenew marks the special session.renew prompt.
+	IsSessionRenew bool
 
 	Decision *DecisionRecord
 	Result   *ResultRecord
