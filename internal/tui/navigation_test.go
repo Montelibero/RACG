@@ -369,6 +369,7 @@ func TestServerInfoTextShowsIdentityAndPaths(t *testing.T) {
 		Hostname: "server1",
 		Listen:   "100.82.1.2:8777",
 		DBPath:   "/root/.config/racg/docker.db",
+		TLS:      func() TLSPortStatus { return TLSPortStatus{} },
 	})
 	for _, want := range []string{
 		"RACG serve v0.3.4",
@@ -377,10 +378,40 @@ func TestServerInfoTextShowsIdentityAndPaths(t *testing.T) {
 		"profile: docker",
 		"listening: http://100.82.1.2:8777",
 		"db: /root/.config/racg/docker.db",
+		"tls: off\n",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("server info missing %q:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "cert_sha256") {
+		t.Fatalf("closed TLS port must not print a fingerprint:\n%s", got)
+	}
+}
+
+func TestServerInfoTextShowsOnDemandHTTPS(t *testing.T) {
+	cfg := ServeUIConfig{
+		Version:  "0.6.5",
+		Profile:  "docker",
+		Hostname: "server1",
+		Listen:   "100.82.1.2:8777",
+		TLS: func() TLSPortStatus {
+			return TLSPortStatus{Enabled: true, Port: 8778, CertSHA256: "ab12"}
+		},
+	}
+	got := serverInfoText(cfg)
+	for _, want := range []string{"tls: https://server1:8778\n", "cert_sha256: ab12\n"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("server info missing %q:\n%s", want, got)
+		}
+	}
+	// The Copy overlay carries the same lines to the agent.
+	if copy := PairingCopyText(cfg, "GQ6BN2"); !strings.Contains(copy, "tls: https://server1:8778\ncert_sha256: ab12\n") {
+		t.Fatalf("copy text missing tls lines:\n%s", copy)
+	}
+	// Without a TLS port on the server (headless) the line says so.
+	if got := tlsText(ServeUIConfig{}); got != "tls: unavailable\n" {
+		t.Fatalf("tlsText without TLS func=%q", got)
 	}
 }
 

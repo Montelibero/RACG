@@ -86,6 +86,8 @@ func (r *Root) Run(args []string) int {
 		return NewConfigCmd(r.stdout, r.stderr).Run(rest[1:])
 	case "file":
 		return NewFileCmd(r.stdout, r.stderr).Run(rest[1:])
+	case "tls":
+		return NewTLSCmd(r.stdout, r.stderr).Run(rest[1:])
 	default:
 		fmt.Fprintln(r.stderr, usage())
 		return 2
@@ -112,6 +114,7 @@ commands:
   request    list recent session requests, wait, cancel, tail, or read logs
   file       read, patch, upload, or download files through approval
   config     set env/json/yaml config keys through approval
+  tls        on-demand HTTPS for a saved client profile: enable, disable, status
   rules      list, enable/disable/delete, and install presets
   sessions   inspect persisted audit sessions
   update     update racg from GitHub Releases
@@ -172,6 +175,15 @@ file helpers:
   racg file upload ./secret.bin /srv/secret.bin --mode 0600
   racg file download /srv/remote.bin ./local.bin
   racg file download /srv/remote.bin ./local.bin --force
+
+https on demand (networks that inspect plain HTTP):
+  racg tls enable [--port N] [--name PROFILE]
+  racg tls status
+  racg tls disable
+  The server always serves HTTP; enable asks it to open one HTTPS port with a
+  self-signed certificate and pins that certificate in the client profile.
+  Every later command of that profile uses HTTPS; other profiles are untouched.
+  After a server restart the HTTPS port is closed: run racg tls enable again.
 
 config helpers:
   racg config set /app/.env PORT 8080 --format env

@@ -123,12 +123,12 @@ func (c *RequestCmd) RunRun(args []string) int {
 		return 2
 	}
 
-	resolvedHost, resolvedToken, err := resolveClientAuthNamed(*host, *token, *name)
+	endpoint, err := resolveClientEndpoint(*host, *token, *name)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
+	client, err := newRACGClientFor(endpoint, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
@@ -205,7 +205,7 @@ func (c *RequestCmd) RunRun(args []string) int {
 	})
 	if err != nil {
 		fmt.Fprintf(c.stderr, "request wait failed: %v\n", err)
-		printResumeHint(c.stderr, created.RequestID, *name, resolvedHost)
+		printResumeHint(c.stderr, created.RequestID, *name, endpoint.Host)
 		return 1
 	}
 	printRequestReport(c.stdout, filterRequestOutput(outcome.Record, *unredacted), outcome.LiveOutputPrinted)
@@ -250,12 +250,12 @@ func (c *RequestCmd) runWait(args []string) int {
 		return 2
 	}
 
-	resolvedHost, resolvedToken, err := resolveClientAuthNamed(*host, *token, *name)
+	endpoint, err := resolveClientEndpoint(*host, *token, *name)
 	if err != nil {
 		fmt.Fprintln(c.stderr, err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
+	client, err := newRACGClientFor(endpoint, c.stderr)
 	if err != nil {
 		fmt.Fprintln(c.stderr, err)
 		return 2
@@ -274,7 +274,7 @@ func (c *RequestCmd) runWait(args []string) int {
 	})
 	if err != nil {
 		fmt.Fprintf(c.stderr, "request wait failed: %v\n", err)
-		printResumeHint(c.stderr, requestID, *name, resolvedHost)
+		printResumeHint(c.stderr, requestID, *name, endpoint.Host)
 		return 1
 	}
 	printRequestReport(c.stdout, filterRequestOutput(outcome.Record, *unredacted), outcome.LiveOutputPrinted)
@@ -297,12 +297,12 @@ func (c *RequestCmd) runCancel(args []string) int {
 		return 2
 	}
 
-	resolvedHost, resolvedToken, err := resolveClientAuthNamed(*host, *token, *name)
+	endpoint, err := resolveClientEndpoint(*host, *token, *name)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
+	client, err := newRACGClientFor(endpoint, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
@@ -331,12 +331,12 @@ func (c *RequestCmd) runList(args []string) int {
 		return 2
 	}
 
-	resolvedHost, resolvedToken, err := resolveClientAuthNamed(*host, *token, *name)
+	endpoint, err := resolveClientEndpoint(*host, *token, *name)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
+	client, err := newRACGClientFor(endpoint, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
@@ -419,12 +419,12 @@ func (c *RequestCmd) runLogs(args []string) int {
 		return 2
 	}
 
-	resolvedHost, resolvedToken, err := resolveClientAuthNamed(*host, *token, *name)
+	endpoint, err := resolveClientEndpoint(*host, *token, *name)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
+	client, err := newRACGClientFor(endpoint, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
@@ -494,12 +494,12 @@ func (c *RequestCmd) runTail(args []string) int {
 		return 2
 	}
 
-	resolvedHost, resolvedToken, err := resolveClientAuthNamed(*host, *token, *name)
+	endpoint, err := resolveClientEndpoint(*host, *token, *name)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
+	client, err := newRACGClientFor(endpoint, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
@@ -539,9 +539,11 @@ func (c *RequestCmd) runTail(args []string) int {
 }
 
 type racgClient struct {
-	baseURL    string
-	token      string
-	http       *http.Client
+	baseURL string
+	token   string
+	http    *http.Client
+	// tlsURL is set when the pinned HTTPS port is in use; baseURL equals it.
+	tlsURL     string
 	unredacted bool
 	notice     io.Writer
 	renewPoll  time.Duration
@@ -815,6 +817,10 @@ func sleepUntilNextPoll(interval time.Duration, deadline time.Time) {
 }
 
 func isRetryableWaitError(err error) bool {
+	if errors.Is(err, errTLSPinMismatch) {
+		// A different server certificate is not a hiccup: retrying cannot fix it.
+		return false
+	}
 	var statusErr *httpStatusError
 	if errors.As(err, &statusErr) {
 		return statusErr.StatusCode == http.StatusRequestTimeout || statusErr.StatusCode == http.StatusTooManyRequests || statusErr.StatusCode >= 500
@@ -938,12 +944,12 @@ func (c *racgClient) rawRequest(ctx context.Context, method, path string, body a
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, c.transportError(err)
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, c.transportError(err)
 	}
 	return resp.StatusCode, respBody, nil
 }
@@ -1050,6 +1056,10 @@ func (c *racgClient) renewSession(ctx context.Context, pendingOp json.RawMessage
 
 		status, body, err := c.rawRequest(ctx, http.MethodGet, "/v1/session/renewal/"+url.PathEscape(created.RequestID), nil)
 		if err != nil {
+			if errors.Is(err, errTLSPinMismatch) {
+				// The server certificate changed: polling cannot fix that.
+				return err
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}

@@ -179,6 +179,10 @@ func (c *ServeCmd) run(parent context.Context, args []string) int {
 		API:      s.API(),
 		Store:    s.Store(),
 		ExitFunc: stop,
+		TLS: func() tui.TLSPortStatus {
+			st := s.TLSStatus()
+			return tui.TLSPortStatus{Enabled: st.Enabled, Port: st.Port, CertSHA256: st.CertSHA256}
+		},
 	})
 
 	stop()

@@ -25,6 +25,9 @@ type Server struct {
 	api        *httpapi.API
 	st         *store.Store
 	tm         *auth.TokenManager
+	// tls is the on-demand HTTPS port; nil for the headless pipeline, which
+	// exposes no TCP listener of its own.
+	tls *tlsPort
 }
 
 func New(cfg config.Config) (*Server, error) {
@@ -79,24 +82,49 @@ func New(cfg config.Config) (*Server, error) {
 		_ = st.UpsertAuthToken(ctx, hash, claims.SessionID, claims.ClientID, claims.Role, claims.ExpiresAt)
 	})
 
-	api := httpapi.New(cfg, httpapi.WithRulesEngine(re), httpapi.WithStore(st), httpapi.WithTokenManager(tm))
+	hostname, _ := os.Hostname()
+	s := &Server{cfg: cfg, st: st, tm: tm}
+	opts := []httpapi.Option{httpapi.WithRulesEngine(re), httpapi.WithStore(st), httpapi.WithTokenManager(tm)}
+	if cfg.SocketPath == "" {
+		s.tls = newTLSPort(cfg, func() http.Handler { return s.handler }, s.defaultTLSPort, hostname)
+		opts = append(opts, httpapi.WithTLSController(s.tls))
+	}
+	api := httpapi.New(cfg, opts...)
 	if err := api.RehydrateFromStore(context.Background()); err != nil {
 		_ = st.Close()
 		return nil, fmt.Errorf("store rehydrate: %w", err)
 	}
 	handler := api.Handler()
 
-	return &Server{
-		cfg: cfg,
-		httpServer: &http.Server{
-			Handler:           handler,
-			ReadHeaderTimeout: 5 * time.Second,
-		},
-		handler: handler,
-		api:     api,
-		st:      st,
-		tm:      tm,
-	}, nil
+	s.httpServer = &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	s.handler = handler
+	s.api = api
+	return s, nil
+}
+
+// TLSStatus reports the on-demand HTTPS port of an interactive server.
+func (s *Server) TLSStatus() httpapi.TLSStatus {
+	if s.tls == nil {
+		return httpapi.TLSStatus{}
+	}
+	return s.tls.TLSStatus()
+}
+
+// defaultTLSPort is the port after the plain one; an ephemeral plain port
+// (0) means an ephemeral TLS port too.
+func (s *Server) defaultTLSPort() int {
+	if s.ln != nil {
+		if addr, ok := s.ln.Addr().(*net.TCPAddr); ok && addr.Port > 0 && addr.Port < 65535 {
+			return addr.Port + 1
+		}
+	}
+	if s.cfg.Port > 0 && s.cfg.Port < 65535 {
+		return s.cfg.Port + 1
+	}
+	return 0
 }
 
 func (s *Server) Handler() http.Handler {
@@ -125,6 +153,7 @@ func (s *Server) Run(ctx context.Context, ready chan<- struct{}) error {
 	if s.st != nil {
 		defer func() { _ = s.st.Close() }()
 	}
+	defer s.tls.Close()
 
 	var ln net.Listener
 	var err error

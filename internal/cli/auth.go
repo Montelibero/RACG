@@ -68,18 +68,30 @@ func (c *AuthCmd) RunLogin(args []string) int {
 	if profile == "" {
 		profile = autoClientProfileName(h)
 	}
-	configPath, err := saveNamedClientConfig(profile, clientConfig{
+	saved := clientConfig{
 		Host:      h,
 		Token:     resp.SessionToken,
 		SessionID: resp.SessionID,
 		ClientID:  strings.TrimSpace(*clientID),
 		ExpiresAt: resp.ExpiresAt,
-	})
+	}
+	// Re-login to the same server keeps its pinned HTTPS port. The existing
+	// profile is looked up by the name it is saved under (host-derived when
+	// --name is omitted), or by the explicit RACG_CLIENT_CONFIG file.
+	if old, oldErr := loadProfileForLogin(profile); oldErr == nil && normalizeClientHost(old.Host) == h {
+		saved.TLSPort, saved.TLSSHA256 = old.TLSPort, old.TLSSHA256
+	}
+	configPath, err := saveNamedClientConfig(profile, saved)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "config save failed: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(c.stdout, "logged_in=true\nprofile: %s\nhost: %s\nsession_id: %s\nexpires_at: %s\nconfig_path: %s\n", profile, h, resp.SessionID, resp.ExpiresAt, configPath)
+	if saved.tls() != nil {
+		if u, urlErr := tlsURL(h, saved.TLSPort); urlErr == nil {
+			fmt.Fprintf(c.stdout, "tls: %s\n", u)
+		}
+	}
 	fmt.Fprintf(c.stdout, "hint: export RACG_CLIENT_NAME=%s\n", profile)
 	fmt.Fprintf(c.stdout, "hint: or pass --name %s per command\n", profile)
 	printVersionCompatibilityWarning(c.stderr, resp.ServerVersion)
@@ -109,6 +121,9 @@ server without server_version prints a recommendation but never blocks login.
 An expired idle session is renewed by the next operational command through a
 TUI/phone Extend prompt; racg session status only reports EXPIRED or ENDED. Use login
 for a new client or after a denied renewal.
+
+Logging in again to the same server keeps the HTTPS port pinned by racg tls enable
+in that profile; the pairing itself always goes over plain HTTP.
 `
 }
 
@@ -176,31 +191,36 @@ func (c *AuthCmd) runSessionStatus(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	h, tok, err := resolveClientAuthNamed(*host, *token, *name)
+	endpoint, err := resolveClientEndpoint(*host, *token, *name)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(h, tok, c.stderr)
+	h := endpoint.Host
+	client, err := newRACGClientFor(endpoint, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
 	me, err := client.sessionMeNoRenew()
+	tlsLine := "tls: off\n"
+	if client.tlsURL != "" {
+		tlsLine = "tls: " + client.tlsURL + "\n"
+	}
 	if err != nil {
 		var statusErr *httpStatusError
 		if errors.As(err, &statusErr) && errorCodeIs([]byte(statusErr.Body), "SESSION_EXPIRED") {
-			fmt.Fprintf(c.stdout, "host: %s\nstatus: EXPIRED\nhint: the next operational command asks the operator to extend this session\n", h)
+			fmt.Fprintf(c.stdout, "host: %s\n"+tlsLine+"status: EXPIRED\nhint: the next operational command asks the operator to extend this session\n", h)
 			return 0
 		}
 		if errors.Is(err, errSessionEnded) || (errors.As(err, &statusErr) && errorCodeIs([]byte(statusErr.Body), "SESSION_ENDED")) {
-			fmt.Fprintf(c.stdout, "host: %s\nstatus: ENDED\nhint: this session was denied or revoked; run racg login with a new pairing code\n", h)
+			fmt.Fprintf(c.stdout, "host: %s\n"+tlsLine+"status: ENDED\nhint: this session was denied or revoked; run racg login with a new pairing code\n", h)
 			return 0
 		}
 		fmt.Fprintf(c.stderr, "session status failed: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(c.stdout, "host: %s\nsession_id: %s\nclient_id: %s\nrole: %s\nexpires_at: %s\nprivilege_mode: %s\n", h, me.SessionID, me.ClientID, me.Role, me.ExpiresAt, me.PrivilegeMode)
+	fmt.Fprintf(c.stdout, "host: %s\n"+tlsLine+"session_id: %s\nclient_id: %s\nrole: %s\nexpires_at: %s\nprivilege_mode: %s\n", h, me.SessionID, me.ClientID, me.Role, me.ExpiresAt, me.PrivilegeMode)
 	return 0
 }
 

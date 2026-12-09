@@ -73,6 +73,16 @@ RACG_HOST="$HOST" RACG_TOKEN="$TOKEN" racg request logs <id> --live
 
 Do not print saved tokens in chat or logs.
 
+If requests never reach the server in a network that inspects plain HTTP (the client hangs or the request is dropped before approval appears), ask the running server for an HTTPS port, then continue with the same profile:
+
+```bash
+export RACG_CLIENT_NAME=server
+racg tls enable            # https://server:8778 by default; --port N for a specific port
+racg tls status
+```
+
+The enable request goes over the existing HTTP connection and carries no secret beyond the token; afterwards every command of the profile uses HTTPS and pins the server certificate by the fingerprint stored in the profile. After a server restart the port is closed: run `racg tls enable` again. `racg tls disable` returns the profile to HTTP. The server has one HTTPS port shared by all agents of that server: do not disable it or move it with `--port` while other agents use it.
+
 ## Update RACG
 
 For an already installed binary, prefer the built-in updater over piping the installer again:
@@ -460,3 +470,6 @@ Useful endpoints:
 - `REQUEST_NOT_FINISHED`: use `logs --live` or `tail`; final stdout/stderr are not available yet.
 - `ALLOW_ALWAYS_NOT_PERMITTED`: request is dangerous by policy.
 - `401/403`: token expired or invalid. Inside the 30-day renewable window `racg` asks the operator to extend it and retries automatically. If renewal is denied, the session is ended permanently: log in again with a fresh pairing code.
+- `TLS_PIN_MISMATCH`: the server presented a different certificate than the profile pins. Check the server, then run `racg tls enable` again; the client never falls back to HTTP on its own.
+- `HTTPS port ... is closed (the server was restarted?)`: run `racg tls enable` again; the server only opens the port on request.
+- `racg tls enable` answers `404` / `update racg on the server`: the server binary predates on-demand HTTPS; update it and restart. `TLS_UNAVAILABLE` means the headless pipeline, which has no HTTPS port.

@@ -27,6 +27,7 @@ func TestPairingCopyText(t *testing.T) {
 		"profile: docker",
 		"listening: http://100.82.1.2:8777",
 		"db: /root/.config/racg/docker.db",
+		"tls: unavailable",
 		"pairing_code=" + code,
 		"racg login --host server1:8777 --pairing-code " + code,
 	} {

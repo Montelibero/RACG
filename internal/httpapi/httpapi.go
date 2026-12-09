@@ -117,6 +117,10 @@ type API struct {
 	approverPairingToken        []byte
 	approverPairingTokenExpires time.Time
 	serverName                  string
+
+	// tls is the on-demand HTTPS port of an interactive server; nil on the
+	// headless pipeline, where /v1/tls* answers TLS_UNAVAILABLE.
+	tls TLSController
 }
 
 type requestRecord struct {
@@ -1107,6 +1111,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("/v1/requests", a.withAuth(a.handleRequests))
 	mux.HandleFunc("/v1/requests/", a.withAuth(a.handleRequestByID))
 	mux.HandleFunc("/v1/events", a.handleEventsWS)
+	a.registerTLSRoutes(mux)
 	a.registerApproverRoutes(mux)
 
 	if !a.cfg.LockFirstClientAddr {
@@ -1153,6 +1158,7 @@ func (a *API) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"features": map[string]any{
 			"lock_first_client_addr": a.cfg.LockFirstClientAddr,
 		},
+		"tls": a.tlsInfo(),
 		"supported_ops": []string{
 			"cmd.run",
 			"fs.read",

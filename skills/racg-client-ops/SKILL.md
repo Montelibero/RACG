@@ -28,6 +28,7 @@ Manual approval and denial are local to the server TUI, or performed by an enrol
    - Treat a client/server version warning from `racg login` as a recommendation, not a login failure. Ask the user before updating either side.
    - Otherwise check `racg session status`.
    - Do not expose saved tokens in chat or logs.
+   - If requests vanish in a network that inspects plain HTTP (nothing reaches approval, the command hangs or is dropped), run `racg tls enable` once: the running server opens an HTTPS port and the profile pins its certificate, so every later command of that profile uses HTTPS. After a server restart run it again. Never downgrade a pinned profile to plain HTTP to work around `TLS_PIN_MISMATCH`. The server's HTTPS port is shared by all agents of that server: keep the default port and do not disable it while others use it.
    - If a command reports an expired session, the CLI creates a `session.renew` prompt, prints `session expired; asking the operator to extend it in RACG`, and retries automatically. Wait for the extension; do not run `racg login` while the prompt is pending. If the operator denies it, stop and ask for a new pairing code.
 2. Submit commands with `racg run -- <argv...>`.
    - Use `--no-wait` for long-running commands or when the user wants to approve in TUI first.

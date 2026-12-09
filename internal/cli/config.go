@@ -64,12 +64,12 @@ func (c *ConfigCmd) runSet(args []string) int {
 		backupValue = false
 	}
 
-	resolvedHost, resolvedToken, err := resolveClientAuthNamed(*host, *token, *name)
+	endpoint, err := resolveClientEndpoint(*host, *token, *name)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
+	client, err := newRACGClientFor(endpoint, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2

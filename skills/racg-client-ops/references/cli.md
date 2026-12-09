@@ -65,6 +65,25 @@ The operator approves `Extend` in the TUI or on the phone. The CLI then prints `
 - `racg session status` reports `EXPIRED` or `ENDED` without prompting. Use it for a
   diagnostic check; the next operational command triggers the prompt.
 
+### HTTPS on demand
+
+For networks that read plain HTTP and drop requests carrying secret-like content. The server keeps serving HTTP; the agent asks it for one HTTPS port:
+
+```bash
+export RACG_CLIENT_NAME=server
+racg tls enable              # https://server:8778 by default (HTTP port + 1)
+racg tls enable --port 9000  # a specific port; a busy one moves to the next free
+racg tls status              # profile side and server side
+racg tls disable             # close the port, return the profile to HTTP
+```
+
+- The enable request travels over the existing HTTP connection and carries only the bearer token. The server generates a self-signed certificate and stores it, so its fingerprint survives restarts.
+- Afterwards every command of the profile uses `https://<host>:<port>` and verifies the server by the pinned fingerprint. Other profiles are untouched.
+- The server has one HTTPS port shared by all agents of that server. Do not run `racg tls disable` or move the port with `--port` while other agents use it; keep the default port.
+- After a server restart the port is closed: run `racg tls enable` again. `racg login` to the same server keeps the pin.
+- `TLS_PIN_MISMATCH` means a different certificate: check the server, then enable again. Do not strip the pin to bypass it.
+- `404` on enable: the server binary predates this feature, update it. `TLS_UNAVAILABLE`: headless pipeline, which has no HTTPS port.
+
 ## Run
 
 Submit and wait:

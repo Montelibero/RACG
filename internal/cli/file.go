@@ -95,12 +95,12 @@ func (c *FileCmd) runUpload(args []string) int {
 		return 1
 	}
 
-	resolvedHost, resolvedToken, err := resolveClientAuthNamed(*host, *token, *name)
+	endpoint, err := resolveClientEndpoint(*host, *token, *name)
 	if err != nil {
 		fmt.Fprintln(c.stderr, err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
+	client, err := newRACGClientFor(endpoint, c.stderr)
 	if err != nil {
 		fmt.Fprintln(c.stderr, err)
 		return 2
@@ -163,12 +163,12 @@ func (c *FileCmd) runDownload(args []string) int {
 		return 1
 	}
 
-	resolvedHost, resolvedToken, err := resolveClientAuthNamed(*host, *token, *name)
+	endpoint, err := resolveClientEndpoint(*host, *token, *name)
 	if err != nil {
 		fmt.Fprintln(c.stderr, err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
+	client, err := newRACGClientFor(endpoint, c.stderr)
 	if err != nil {
 		fmt.Fprintln(c.stderr, err)
 		return 2
@@ -261,7 +261,7 @@ func (c *racgClient) stageUploadOnce(r io.Reader) (stagedUploadResponse, int, []
 	client.Timeout = 0
 	resp, err := client.Do(req)
 	if err != nil {
-		return stagedUploadResponse{}, 0, nil, err
+		return stagedUploadResponse{}, 0, nil, c.transportError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -313,7 +313,7 @@ func (c *racgClient) downloadRequestFileOnce(requestID, destination string, repl
 	client.Timeout = 0
 	resp, err := client.Do(req)
 	if err != nil {
-		return downloadedFile{}, 0, nil, err
+		return downloadedFile{}, 0, nil, c.transportError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -446,12 +446,12 @@ func (c *FileCmd) runPatch(args []string) int {
 }
 
 func (c *FileCmd) submitFileRequest(host, token, name string, noWait bool, pollInterval, waitTimeout time.Duration, opType string, payload map[string]any, unredacted, numberStdout bool) int {
-	resolvedHost, resolvedToken, err := resolveClientAuthNamed(host, token, name)
+	endpoint, err := resolveClientEndpoint(host, token, name)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2
 	}
-	client, err := newRACGClient(resolvedHost, resolvedToken, c.stderr)
+	client, err := newRACGClientFor(endpoint, c.stderr)
 	if err != nil {
 		fmt.Fprintf(c.stderr, "%v\n", err)
 		return 2

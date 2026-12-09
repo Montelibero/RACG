@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +30,16 @@ type ServeUIConfig struct {
 	API      application.InteractiveBackend
 	Store    application.HistoryReader
 	ExitFunc func()
+
+	// TLS reports the on-demand HTTPS port; nil means the server has none.
+	TLS func() TLSPortStatus
+}
+
+// TLSPortStatus mirrors the server's HTTPS port for the Server tab.
+type TLSPortStatus struct {
+	Enabled    bool
+	Port       int
+	CertSHA256 string
 }
 
 func RunServeUI(ctx context.Context, cfg ServeUIConfig) error {
@@ -419,14 +431,41 @@ func serverInfoText(cfg ServeUIConfig) string {
 	if profile == "" {
 		profile = "(default)"
 	}
-	return fmt.Sprintf("RACG serve v%s\nidentity: %s\nhostname: %s\nprofile: %s\nlistening: %s\ndb: %s\n",
+	return fmt.Sprintf("RACG serve v%s\nidentity: %s\nhostname: %s\nprofile: %s\nlistening: %s\ndb: %s\n%s",
 		cfg.Version,
 		serverIdentity(cfg.Profile, cfg.Hostname, cfg.Listen),
 		cfg.Hostname,
 		profile,
 		listen,
 		cfg.DBPath,
+		tlsText(cfg),
 	)
+}
+
+// tlsText is the HTTPS line of the Server tab: off, or the pinned endpoint
+// with its certificate fingerprint for agents.
+func tlsText(cfg ServeUIConfig) string {
+	if cfg.TLS == nil {
+		return "tls: unavailable\n"
+	}
+	st := cfg.TLS()
+	if !st.Enabled || st.Port <= 0 {
+		return "tls: off\n"
+	}
+	return fmt.Sprintf("tls: https://%s\ncert_sha256: %s\n", serverEndpoint(cfg.Hostname, withPort(cfg.Listen, st.Port)), st.CertSHA256)
+}
+
+// withPort replaces the port of a host:port or URL-ish listen address.
+func withPort(listen string, port int) string {
+	listen = strings.TrimSpace(listen)
+	if host, _, err := net.SplitHostPort(listen); err == nil {
+		return net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	if u, err := url.Parse(listen); err == nil && u.Host != "" {
+		u.Host = net.JoinHostPort(u.Hostname(), strconv.Itoa(port))
+		return u.Host
+	}
+	return listen
 }
 
 func hotkeyRune(r rune) rune {
@@ -1370,7 +1409,7 @@ func buildPairingPage(ctx context.Context, app *tview.Application, pages *tview.
 
 	root := tview.NewFlex().SetDirection(tview.FlexRow).
 		AddItem(s.buildMainTabs(app, pages), 1, 0, false).
-		AddItem(title, 6, 0, false).
+		AddItem(title, 9, 0, false).
 		AddItem(code, 4, 0, false).
 		AddItem(meta, 0, 1, false).
 		AddItem(btns, 1, 0, true)

@@ -108,6 +108,28 @@
               }
             }
           },
+          "tls": {
+            "type": "object",
+            "description": "On-demand HTTPS port: available on interactive racg serve, not on the headless pipeline.",
+            "properties": {
+              "available": {
+                "type": "boolean",
+                "description": "Whether this server can open an HTTPS port (POST /v1/tls/enable)."
+              },
+              "enabled": {
+                "type": "boolean",
+                "description": "Whether the port is open right now."
+              },
+              "port": {
+                "type": "integer",
+                "description": "Open HTTPS port; 0 while disabled."
+              },
+              "cert_sha256": {
+                "type": "string",
+                "description": "Lowercase hex SHA-256 of the DER certificate, pinned by agents."
+              }
+            }
+          },
           "supported_ops": {
             "type": "array",
             "items": {
@@ -821,6 +843,39 @@
           "created_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "TLSEnableRequest": {
+        "type": "object",
+        "properties": {
+          "port": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535,
+            "description": "Port to bind; 0 or omitted means the port after the plain HTTP one. A busy port moves to the next free one.",
+            "default": 0
+          }
+        }
+      },
+      "TLSStatusResponse": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "port"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the HTTPS port is open right now."
+          },
+          "port": {
+            "type": "integer",
+            "description": "Open HTTPS port; 0 while disabled."
+          },
+          "cert_sha256": {
+            "type": "string",
+            "description": "Lowercase hex SHA-256 of the DER certificate. Clients pin this instead of trusting a CA."
           }
         }
       }
@@ -1717,6 +1772,165 @@
           },
           "401": {
             "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tls": {
+      "get": {
+        "summary": "On-demand HTTPS port status",
+        "description": "Reports the HTTPS port that POST /v1/tls/enable opens next to the plain HTTP port. The same API is served there with a self-signed certificate; agents pin it by cert_sha256. The headless pipeline has no HTTPS port and answers 404 TLS_UNAVAILABLE.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "current state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TLSStatusResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "TLS_UNAVAILABLE: this server exposes no HTTPS port",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tls/enable": {
+      "post": {
+        "summary": "Open the HTTPS port on demand",
+        "description": "Asks the running server to open one more port serving the same API over HTTPS with a self-signed certificate, and returns the port with the certificate fingerprint to pin. No restart and no server flag are involved. port 0 or omitted means the port after the plain one; a busy port moves to the next free one, which the response reports. The port stays open until POST /v1/tls/disable or a server restart; after a restart call enable again. The certificate is generated once and persisted, so its fingerprint survives restarts. The request carries no secret beyond the bearer token, so it can be sent over plain HTTP even where content inspection drops other requests.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TLSEnableRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "port open",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TLSStatusResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BAD_REQUEST: body is not JSON or port is outside 0..65535",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "TLS_UNAVAILABLE: this server exposes no HTTPS port",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "TLS_ENABLE_FAILED: no port could be bound or the certificate could not be created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tls/disable": {
+      "post": {
+        "summary": "Close the HTTPS port",
+        "description": "Closes the on-demand HTTPS port shared by all agent sessions of this server. The plain HTTP port is untouched. Agents that pinned the port fall back to asking for it again.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "port closed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TLSStatusResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "TLS_UNAVAILABLE: this server exposes no HTTPS port",
             "content": {
               "application/json": {
                 "schema": {

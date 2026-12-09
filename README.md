@@ -18,6 +18,8 @@ RACG is a local Approval Gateway for privileged operations. A client sends reque
   push, decision history, remote session/device management
 - Headless split: privileged pipeline on a unix socket + unprivileged public
   facade, one-command Ubuntu setup
+- On-demand HTTPS port (`racg tls enable`) with certificate pinning, for
+  networks that inspect plain HTTP; plain HTTP stays the default
 
 ## Local run
 
@@ -139,6 +141,36 @@ Use `racg request cancel <id>` to cancel a pending approval or stop a running co
 Use `racg config set` to request a format-aware config edit without shell scripts. It supports `env`, `json`, and `yaml`; writes a backup next to an existing file by default; validates the result before replacing the file; and uses dotted keys for `json`/`yaml`. Pass `--create` to atomically create a missing file with mode `0600`; its parent directory must already exist.
 Use `racg file read` and `racg file patch` for plain text files such as HAProxy, nginx, systemd unit files, or other non-JSON/YAML configs. `file patch` submits an `fs.patch_unified` request and expects a unified diff.
 Use `racg file upload <local> <remote>` and `racg file download <remote> <local>` for binary or large files. Both create approval requests. File bytes are streamed outside JSON, checked with SHA-256, and written atomically. Upload preserves an existing target's permissions or uses `0644` for a new file; pass `--mode 0600` when needed. Download refuses to replace a local file unless `--force` is passed. The server default transfer limit is 100 MiB and can be changed with `racg serve --max-transfer-bytes N`.
+
+## HTTPS on demand
+
+Some networks read plain HTTP and drop requests whose body looks like it
+carries a secret — which is most of what RACG sends. The server always serves
+HTTP as before, and an agent can ask the running server for one HTTPS port:
+
+```bash
+export RACG_CLIENT_NAME=server
+racg tls enable            # opens https://server:8778 by default (HTTP port + 1)
+racg tls status
+racg tls disable           # closes the port; the profile returns to HTTP
+```
+
+`racg tls enable` calls the server over the existing HTTP connection (the
+request carries only the bearer token), the server generates a self-signed
+certificate and opens the port, and the client stores the port and the
+certificate fingerprint in the profile. From then on every command of that
+profile — `run`, `file`, `request`, `config`, `session` — goes over HTTPS and
+verifies the server by that fingerprint instead of by a CA. Other profiles and
+the phone approver are untouched. Nothing is restarted and no server flag changes;
+the Server tab shows `tls: off` or `tls: https://host:port` with the
+fingerprint, and the Copy button includes it.
+
+- A busy port moves to the next free one; the response and `racg tls status` report the real port. `--port N` requests a specific one.
+- After a server restart the HTTPS port is closed: run `racg tls enable` again. The certificate is persisted, so the fingerprint stays the same.
+- A fingerprint mismatch fails as `TLS_PIN_MISMATCH`; the client never falls back to HTTP silently.
+- `racg login` to the same server keeps the pinned port.
+- The server has one HTTPS port shared by all agents of that server: an agent that runs `racg tls disable` or moves the port with `--port` affects the other agents' pins (they get a closed-port error and run `racg tls enable` again). Keep the default port when several agents use the server.
+- The headless pipeline has no HTTPS port (`TLS_UNAVAILABLE`); this feature is for interactive `racg serve`.
 
 ## Agent skill
 

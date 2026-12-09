@@ -45,6 +45,9 @@ func TestOpenAPIDocumentCoversCoreEndpoints(t *testing.T) {
 		"/v1/requests/{request_id}/logs/stderr",
 		"/v1/requests/{request_id}/file",
 		"/v1/events",
+		"/v1/tls",
+		"/v1/tls/enable",
+		"/v1/tls/disable",
 		"/v1/approver/challenge",
 		"/v1/approver/pairing",
 		"/v1/approver/requests",
@@ -85,7 +88,7 @@ func TestOpenAPIDocumentCoversCoreEndpoints(t *testing.T) {
 	if schemas == nil {
 		t.Fatalf("missing components.schemas")
 	}
-	for _, name := range []string{"CreateRequestRequest", "Op", "CmdRunPayload", "FsUploadPayload", "FsDownloadPayload", "StagedUploadResponse", "SessionRenewRequest", "SessionRenewResponse", "SessionRenewalStatusResponse"} {
+	for _, name := range []string{"CreateRequestRequest", "Op", "CmdRunPayload", "FsUploadPayload", "FsDownloadPayload", "StagedUploadResponse", "SessionRenewRequest", "SessionRenewResponse", "SessionRenewalStatusResponse", "TLSEnableRequest", "TLSStatusResponse"} {
 		if _, ok := schemas[name]; !ok {
 			t.Fatalf("missing schema %q", name)
 		}

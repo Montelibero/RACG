@@ -18,6 +18,35 @@ type clientConfig struct {
 	SessionID string `json:"session_id,omitempty"`
 	ClientID  string `json:"client_id,omitempty"`
 	ExpiresAt string `json:"expires_at,omitempty"`
+
+	// TLSPort/TLSSHA256 are set by `racg tls enable`: every command of this
+	// profile then uses https://<host>:<TLSPort> and pins the server
+	// certificate by TLSSHA256 instead of trusting a CA.
+	TLSPort   int    `json:"tls_port,omitempty"`
+	TLSSHA256 string `json:"tls_sha256,omitempty"`
+}
+
+// clientTLS is the pinned HTTPS endpoint of a saved profile.
+type clientTLS struct {
+	Port   int
+	SHA256 string
+}
+
+func (c clientConfig) tls() *clientTLS {
+	sha := strings.TrimSpace(c.TLSSHA256)
+	if c.TLSPort <= 0 || c.TLSPort > 65535 || sha == "" {
+		return nil
+	}
+	return &clientTLS{Port: c.TLSPort, SHA256: sha}
+}
+
+// clientEndpoint is everything a client command needs to reach the server:
+// the plain HTTP base URL, the bearer token and, when the selected profile
+// has it, the pinned HTTPS port.
+type clientEndpoint struct {
+	Host  string
+	Token string
+	TLS   *clientTLS
 }
 
 func clientConfigPath() (string, error) {
@@ -259,4 +288,49 @@ func loadClientConfigForName(nameFlag string) (clientConfig, error) {
 		return loadNamedClientConfig(name)
 	}
 	return clientConfig{}, errors.New("client profile is required; pass --name, set RACG_CLIENT_NAME, or pass --host and --token")
+}
+
+// loadProfileForLogin reads the profile login is about to overwrite: the
+// explicit RACG_CLIENT_CONFIG file, or the named profile.
+func loadProfileForLogin(name string) (clientConfig, error) {
+	if strings.TrimSpace(os.Getenv("RACG_CLIENT_CONFIG")) != "" {
+		return loadClientConfig()
+	}
+	return loadNamedClientConfig(name)
+}
+
+// resolveProfileName is the profile loadClientConfigForName selects: empty
+// means the explicit RACG_CLIENT_CONFIG file.
+func resolveProfileName(nameFlag string) string {
+	if strings.TrimSpace(os.Getenv("RACG_CLIENT_CONFIG")) != "" {
+		return ""
+	}
+	name := strings.TrimSpace(nameFlag)
+	if name == "" {
+		name = strings.TrimSpace(os.Getenv("RACG_CLIENT_NAME"))
+	}
+	if name == "" {
+		name = strings.TrimSpace(os.Getenv("RACG_PROFILE"))
+	}
+	return sanitizeClientProfileName(name)
+}
+
+// resolveClientEndpoint resolves host and token like resolveClientAuthNamed
+// and attaches the pinned HTTPS port of the selected profile, but only when
+// the resolved host is that profile's server: an explicit --host pointing
+// elsewhere stays plain HTTP.
+func resolveClientEndpoint(hostFlag, tokenFlag, nameFlag string) (clientEndpoint, error) {
+	host, token, err := resolveClientAuthNamed(hostFlag, tokenFlag, nameFlag)
+	if err != nil {
+		return clientEndpoint{}, err
+	}
+	ep := clientEndpoint{Host: host, Token: token}
+	cfg, cfgErr := loadClientConfigForName(nameFlag)
+	if cfgErr != nil {
+		return ep, nil
+	}
+	if pinned := cfg.tls(); pinned != nil && normalizeClientHost(cfg.Host) == host {
+		ep.TLS = pinned
+	}
+	return ep, nil
 }
