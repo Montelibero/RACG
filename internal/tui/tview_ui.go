@@ -385,7 +385,9 @@ func terminalTitle(version, identity string, pending, running, frame int) string
 	return fmt.Sprintf("[RUN %d] %s", running, base)
 }
 
-func serverIdentity(profile, hostname, listen string) string {
+// serverEndpoint is the address the server presents itself on: the listen
+// port with the configured hostname in place of the raw listen IP.
+func serverEndpoint(hostname, listen string) string {
 	endpoint := strings.TrimSpace(listen)
 	if host := strings.TrimSpace(hostname); host != "" {
 		if _, port, err := net.SplitHostPort(endpoint); err == nil && port != "" {
@@ -394,6 +396,11 @@ func serverIdentity(profile, hostname, listen string) string {
 			endpoint = host
 		}
 	}
+	return endpoint
+}
+
+func serverIdentity(profile, hostname, listen string) string {
+	endpoint := serverEndpoint(hostname, listen)
 	if profile = strings.TrimSpace(profile); profile != "" {
 		if endpoint == "" {
 			return profile
@@ -1308,12 +1315,7 @@ func buildPairingPage(ctx context.Context, app *tview.Application, pages *tview.
 	btnQuit := tview.NewButton("Quit").SetSelectedFunc(quit)
 
 	copy := func() {
-		listenURL := cfg.Listen
-		if !strings.Contains(listenURL, "://") {
-			listenURL = "http://" + listenURL
-		}
-		pc := cfg.API.PairingCode()
-		s.openCopyOverlay(app, pages, "Pairing Info", PairingCopyText(listenURL, pc, cfg.Version))
+		s.openCopyOverlay(app, pages, "Pairing Info", PairingCopyText(cfg, cfg.API.PairingCode()))
 	}
 	btnCopy := tview.NewButton("Copy").SetSelectedFunc(copy)
 	btnUpdate := tview.NewButton("Checking...")
