@@ -174,7 +174,11 @@ type uiState struct {
 	pendingOnceBtn       *tview.Button
 	pendingSessBtn       *tview.Button
 	pendingAlwaysBtn     *tview.Button
+	pendingDenyBtn       *tview.Button
 	pendingHint          *tview.TextView
+	pendingCenter        *tview.Flex // "Request details" column of the dashboard
+	pendingActionFlex    *tview.Flex // current layout of the four action buttons
+	pendingActionRows    int         // rows in pendingActionFlex
 	jobIDs               []string
 	jobListSig           string
 	showAllJobs          bool
@@ -1509,12 +1513,15 @@ func buildDashboardPage(app *tview.Application, pages *tview.Pages, s *uiState, 
 	s.pendingOnceBtn = btnOnce
 	s.pendingSessBtn = btnSess
 	s.pendingAlwaysBtn = btnAlways
-	btnRow := tview.NewFlex().SetDirection(tview.FlexColumn).
-		AddItem(btnOnce, 0, 1, false).
-		AddItem(btnSess, 0, 1, false).
-		AddItem(btnAlways, 0, 1, false).
-		AddItem(btnDeny, 0, 1, false)
-	center.AddItem(btnRow, 1, 0, false)
+	s.pendingDenyBtn = btnDeny
+	// One row for now; the before-draw hook below re-lays the buttons out for
+	// the real terminal width before the first frame.
+	s.layoutPendingActions(center, 1)
+	app.SetBeforeDrawFunc(func(screen tcell.Screen) bool {
+		cols, _ := screen.Size()
+		s.adaptPendingActions(cols)
+		return false
+	})
 
 	right := tview.NewFlex().SetDirection(tview.FlexRow).
 		AddItem(s.jobsModeBtn, 1, 0, false).

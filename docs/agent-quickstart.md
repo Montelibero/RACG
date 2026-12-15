@@ -276,6 +276,8 @@ After request creation, status is usually `PENDING_APPROVAL`. The human decides 
 - allow always
 - deny
 
+They are the buttons under the request details and the hotkeys `a once | s session | A always | d deny`. On a narrow terminal the buttons wrap into two rows, then one per row, so every label stays readable; the hotkeys work at any width.
+
 For long-running or pending work, do not submit duplicate requests. Wait for approval, inspect live output after it starts, or cancel if the user asks.
 
 Non-terminal server statuses:
